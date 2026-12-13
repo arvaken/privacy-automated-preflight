@@ -1,0 +1,26 @@
+# Privacy Automated Preflight
+
+A note on every planned change that touches personal data.
+
+Preflight runs inside your own GitHub each time someone proposes a change. It reads only the lines the change adds,
+picks out names, and sends those names to Privacy Automated. Your code never leaves GitHub.
+
+**What leaves GitHub:** the repository's name, the change's number, its commit id, the owners named in your owners
+file, and the names it found: names of keys and settings, web addresses (the host only), software packages, database
+field names and cloud regions. Never a value, a secret, a file or a line of code. Every run prints the whole request
+in its job log.
+
+**What it needs:** permission to read the proposed change and to write one note on it. Nothing else.
+
+## Set it up
+
+1. Make a Preflight key in Privacy Automated (shown once; it can only send Preflight findings to your workspace).
+2. In GitHub, add it to your repository's or organisation's secrets as `PRIVACY_AUTOMATED_KEY`.
+3. Add [`privacy-automated-preflight.yml`](privacy-automated-preflight.yml) to each repository as
+   `.github/workflows/privacy-automated-preflight.yml`.
+4. Tie your repositories to activities in your register with a few rules.
+
+This reads the names in a planned change. It does not read your data. It can miss a vendor or a field whose name gives
+nothing away. It sees only changes proposed after you install it, not what is already in your code. Changes proposed
+from a fork outside your organisation are not checked: GitHub does not give them your secrets. The check's summary
+says so.
