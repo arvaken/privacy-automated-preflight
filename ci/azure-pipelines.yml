@@ -14,8 +14,8 @@ steps:
     fetchDepth: 2
   - script: |
       set -e
-      curl -fsSL -o "$(Agent.TempDirectory)/preflight.py" https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.3.1/preflight.py
-      echo "5f773df9550d1d61d674b6330ee8f8f5d2b3d3a5097e905956096649c968dceb  $(Agent.TempDirectory)/preflight.py" | sha256sum -c -
+      curl -fsSL -o "$(Agent.TempDirectory)/preflight.py" https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.3.2/preflight.py
+      echo "a0177c88019d59f46eee678988284d8afb553aea2d29604873bef8876e583ee3  $(Agent.TempDirectory)/preflight.py" | sha256sum -c -
       python3 "$(Agent.TempDirectory)/preflight.py"
     displayName: Privacy Automated Preflight
     timeoutInMinutes: 15
