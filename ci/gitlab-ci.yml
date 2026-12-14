@@ -1,0 +1,19 @@
+# Privacy Automated Preflight for GitLab: add this job to your .gitlab-ci.yml (or include this file).
+# It reads the names a merge request adds and sends only those names to Privacy Automated.
+# CI/CD variables (Settings > CI/CD > Variables, masked):
+#   PRIVACY_AUTOMATED_KEY           your Preflight key
+#   PRIVACY_AUTOMATED_GITLAB_TOKEN  a project access token, role Reporter, scope api, to write one note on the
+#                                   merge request. Without it the note is in the job log only.
+# First look: Build > Pipelines > Run pipeline, with the variable PRIVACY_AUTOMATED_FIRST_LOOK = 1.
+privacy-automated-preflight:
+  image: python:3.12
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "web" && $PRIVACY_AUTOMATED_FIRST_LOOK == "1"
+  variables:
+    GIT_DEPTH: "50"
+  timeout: 15 minutes
+  script:
+    - curl -fsSL -o /tmp/preflight.py https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.3.0/preflight.py
+    - echo "3732b3dae039c319b2a30baf1c37db5ad76c87225ed2d402ae5d315a4a842e41  /tmp/preflight.py" | sha256sum -c -
+    - python3 /tmp/preflight.py
