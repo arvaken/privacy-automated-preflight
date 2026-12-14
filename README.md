@@ -19,8 +19,12 @@ in its job log.
 3. Add [`privacy-automated-preflight.yml`](privacy-automated-preflight.yml) to each repository as
    `.github/workflows/privacy-automated-preflight.yml`.
 4. Tie your repositories to activities in your register with a few rules.
+5. Optional: take a first look at what is already in your code. In GitHub, open the repository's Actions tab, pick
+   Privacy Automated Preflight, and press Run workflow. It reads the names in the whole repository once, the same way
+   it reads a change, and sends only those names.
 
 This reads the names in a planned change. It does not read your data. It can miss a vendor or a field whose name gives
-nothing away. It sees only changes proposed after you install it, not what is already in your code. Changes proposed
+nothing away. It sees changes proposed after you install it. What is already in your code it sees only
+in a first look, which you run yourself. Changes proposed
 from a fork outside your organisation are not checked: GitHub does not give them your secrets. The check's summary
 says so.

@@ -17,6 +17,14 @@ a line of code. Every request it makes is printed to the job log (``--show``) so
 Privacy Automated answers with the note. File names never leave GitHub: the note marks where a name was found with
 ``{{where:<kind>:<name>}}`` and this script fills in the file links itself.
 
+How it reads (0.2.0, founder PF-3 Q7): it asks the code host's own interface for the change, so no history is
+downloaded. Each host supplies its own reader (``ChangeSource``); GitHub's is here, and GitLab, Bitbucket or Azure
+DevOps can each add theirs. Where a host's interface cannot give the whole change (GitHub stops at 3,000 files and
+leaves out a very large file's lines), every host falls back to fetching just the two commits it needs.
+
+The first look (founder, PF-3 Q8): run by hand (``workflow_dispatch``), it reads the names in the whole repository as
+it stands, from one fetched commit, skipping lock files and copied-in code, and sends them in pieces.
+
 Standard library only, Python 3.9 or later, and the ``git`` command the GitHub runner already has.
 """
 
@@ -33,7 +41,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MARK = "<!-- privacy-automated-preflight -->"
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
 WAIT_AT_MOST = 120  # seconds in all spent waiting when Privacy Automated says "slow down" (a note within 2 minutes)
@@ -354,12 +362,12 @@ def owners_of(rules: list[tuple[str, list[str]]], path: str) -> list[str]:
 
 def request_body(found: Found, *, repository: str, change: int, commit: str, base: str,
                  rules: list[tuple[str, list[str]]], topics: list[str] | None = None,
-                 public: bool = False) -> dict:
+                 public: bool = False, limit: int | None = LIMIT) -> dict:
     def owners(paths: set[str]) -> list[str]:
         return sorted({o for p in paths for o in owners_of(rules, p)})
 
     def cap(items: list[dict]) -> list[dict]:
-        return items[:LIMIT]
+        return items[:limit] if limit else items
 
     names = {
         "keys": cap([{"name": k, "owners": owners(v)} for k, v in sorted(found.keys.items())]),
@@ -370,9 +378,9 @@ def request_body(found: Found, *, repository: str, change: int, commit: str, bas
         "regions": cap([{"cloud": c, "region": r, "store": s, "owners": owners(v)}
                         for (c, r, s), v in sorted(found.regions.items())]),
     }
-    left_out = {k: n - LIMIT for k, n in (("keys", len(found.keys)), ("hosts", len(found.hosts)),
+    left_out = {k: n - (limit or 0) for k, n in (("keys", len(found.keys)), ("hosts", len(found.hosts)),
                                           ("packages", len(found.packages)), ("fields", len(found.fields)),
-                                          ("regions", len(found.regions))) if n > LIMIT}
+                                          ("regions", len(found.regions))) if limit and n > limit}
     body = {"v": 1, "action": VERSION, "repository": repository, "change": change, "commit": commit, "base": base,
             "public": public, "topics": list(topics or [])[:20], "names": names}
     if left_out:
@@ -527,33 +535,317 @@ def summary(text: str) -> None:
     print(text)
 
 
+
+
 CANNOT_SEE = ("This reads the names in a planned change. It does not read your data. It can miss a vendor or a field "
               "whose name gives nothing away.")
 
 
-def git(*args: str) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+# --- Where the change comes from (one reader per code host) ---------------------------------------------------------
 
 
-def git_show(rev: str, path: str) -> str | None:
-    try:
-        return git("show", f"{rev}:{path}")
-    except subprocess.CalledProcessError:
+class TooLarge(Exception):
+    """The host's interface cannot give the whole change; fetch the two commits instead."""
+
+
+class ChangeSource:
+    """What a code host supplies: the change as a ``git diff --unified=0`` text, and a file as it stood at the base
+    ("base") or the head ("head") of the change. ``how`` is printed to the job log."""
+
+    how = ""
+
+    def diff(self) -> str:
+        raise NotImplementedError
+
+    def show(self, which: str, path: str) -> str | None:
+        raise NotImplementedError
+
+
+def git(*args: str, cwd: str | None = None) -> str:
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True, cwd=cwd).stdout
+
+
+class TwoCommits(ChangeSource):
+    """The common fallback for every host: fetch only the change's two commits (no history) and ask git."""
+
+    def __init__(self, clone_url: str, auth_header: str | None, base: str, head: str, workdir: str):
+        self.base, self.head, self.dir = base, head, workdir
+        self.how = "fetched the change's two commits"
+        os.makedirs(workdir, exist_ok=True)
+        git("init", "-q", cwd=workdir)
+        extra = ["-c", f"http.extraheader={auth_header}"] if auth_header else []
+        git(*extra, "fetch", "-q", "--depth=1", "--no-tags", clone_url, base, head, cwd=workdir)
+
+    def diff(self) -> str:
+        return git("diff", "--unified=0", "--no-color", "--no-ext-diff", self.base, self.head, cwd=self.dir)
+
+    def show(self, which: str, path: str) -> str | None:
+        try:
+            return git("show", f"{self.base if which == 'base' else self.head}:{path}", cwd=self.dir)
+        except subprocess.CalledProcessError:
+            return None
+
+
+GITHUB_MAX_FILES = 3000  # GitHub lists at most 3,000 files of a pull request
+
+
+class GitHubChange(ChangeSource):
+    """GitHub's interface: the pull request's files with their added lines, and single files at a commit."""
+
+    how = "read the change through GitHub's interface"
+
+    def __init__(self, repo: str, number: int, base: str, head: str, token: str, call=None):
+        self.repo, self.number, self.head, self.token = repo, number, head, token
+        self.call = call or github
+        self.base = base
+
+    def merge_base(self) -> str:
+        got = self.call("GET", f"/repos/{self.repo}/compare/{self.base}...{self.head}?per_page=1", self.token) or {}
+        return str((got.get("merge_base_commit") or {}).get("sha") or self.base)
+
+    def diff(self) -> str:
+        out: list[str] = []
+        files = 0
+        page = 1
+        while True:
+            got = self.call("GET", f"/repos/{self.repo}/pulls/{self.number}/files?per_page=100&page={page}",
+                            self.token) or []
+            for f in got:
+                files += 1
+                if f.get("status") == "removed":
+                    continue
+                patch = f.get("patch")
+                if patch is None:
+                    if int(f.get("additions") or 0) > 0:
+                        raise TooLarge(f"GitHub left out the lines of {f.get('filename')}")
+                    continue
+                name = f["filename"]
+                out.append(f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n{patch}")
+            if len(got) < 100:
+                break
+            page += 1
+        if files >= GITHUB_MAX_FILES:
+            raise TooLarge("the change has more files than GitHub lists")
+        self.base = self.merge_base()
+        return "\n".join(out)
+
+    def show(self, which: str, path: str) -> str | None:
+        import urllib.parse
+
+        ref = self.base if which == "base" else self.head
+        try:
+            got = self.call("GET", f"/repos/{self.repo}/contents/{urllib.parse.quote(path)}?ref={ref}", self.token)
+        except urllib.error.HTTPError:
+            return None
+        if not isinstance(got, dict) or got.get("encoding") != "base64":
+            return None
+        import base64
+
+        try:
+            return base64.b64decode(got.get("content") or "").decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+
+def github_auth_header(token: str) -> str | None:
+    import base64
+
+    if not token:
         return None
+    return "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+
+
+def read_from(source: ChangeSource, fallback) -> tuple[Found, ChangeSource]:
+    """Read the change from the host's interface, or from the two commits when the interface cannot give it all."""
+    try:
+        diff = source.diff()
+    except TooLarge as e:
+        print(f"{e}; fetching the change's two commits instead.")
+        source = fallback()
+        diff = source.diff()
+    return read_change(diff, source.show), source
+
+
+# --- The first look -------------------------------------------------------------------------------------------------
+
+LOCK_FILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock",
+              "poetry.lock", "Pipfile.lock", "uv.lock", "pdm.lock", "Cargo.lock", "Gemfile.lock", "go.sum",
+              "composer.lock", "packages.lock.json", "gradle.lockfile", "mix.lock", "pubspec.lock", "Podfile.lock",
+              "flake.lock", "conda-lock.yml"}
+COPIED_IN = {"vendor", "third_party", "third-party", "thirdparty", "node_modules", "bower_components", "jspm_packages",
+             "site-packages", ".venv", "venv", "Pods", "Carthage"}
+BUILD_OUTPUT = {"build", "dist", "out", "target", ".next", ".nuxt", ".svelte-kit", "__pycache__", ".gradle", "bin",
+                "obj", "coverage", ".terraform"}
+TOO_LARGE = 1_000_000  # bytes: a file larger than this is generated or data, not code someone wrote
+SKIP_WORDS = {"lock": "lock files", "copied": "copied-in code", "build": "build output", "binary": "not text",
+              "large": "larger than 1 MB"}
+
+
+def skip_reason(path: str) -> str | None:
+    """Why the first look skips a file (founder, PF-3 Q8a), or None to read it."""
+    parts = path.split("/")
+    if parts[-1] in LOCK_FILES:
+        return "lock"
+    folders = parts[:-1]
+    if any(p in COPIED_IN for p in folders):
+        return "copied"
+    if any(p in BUILD_OUTPUT for p in folders) or parts[-1].endswith((".min.js", ".min.css", ".map")):
+        return "build"
+    return None
+
+
+def first_look(root: str) -> tuple[Found, int, dict[str, int]]:
+    """The names in every file of the repository as it stands: (found, files read, files skipped by reason)."""
+    found = Found()
+    read = 0
+    skipped: dict[str, int] = {}
+    paths = [p for p in git("ls-files", "-z", cwd=root).split("\0") if p]
+    for path in sorted(paths):
+        why = skip_reason(path)
+        full = os.path.join(root, path)
+        if why is None:
+            try:
+                size = os.path.getsize(full)
+            except OSError:
+                continue
+            if size > TOO_LARGE:
+                why = "large"
+        if why is None:
+            with open(full, "rb") as f:
+                raw = f.read()
+            if b"\0" in raw:
+                why = "binary"
+            else:
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    why = "binary"
+        if why is not None:
+            skipped[why] = skipped.get(why, 0) + 1
+            continue
+        read += 1
+        lines = text.splitlines()
+        read_keys(path, lines, found)
+        read_hosts(path, lines, found)
+        read_fields(path, lines, found)
+        read_regions(path, lines, found)
+        if manifest_kind(path):
+            read_packages(path, None, text, found)
+    return found, read, skipped
+
+
+def pieces(body: dict, size: int = LIMIT) -> list[dict]:
+    """A large first look is sent in pieces of up to ``size`` names of each kind; each piece is sent again on its own
+    when it fails (giant-size rule 3)."""
+    names = body["names"]
+    n = max(1, max((len(v) + size - 1) // size for v in names.values()) if names else 1)
+    out = []
+    for i in range(n):
+        part = dict(body)
+        part["names"] = {k: v[i * size:(i + 1) * size] for k, v in names.items()}
+        part["piece"], part["pieces"] = i + 1, n
+        out.append(part)
+    return out
+
+
+def skipped_words(skipped: dict[str, int]) -> str:
+    if not skipped:
+        return "skipped none"
+    parts = [f"{n} {SKIP_WORDS[k]}" for k, n in sorted(skipped.items(), key=lambda kv: -kv[1])]
+    return f"skipped {sum(skipped.values())} ({', '.join(parts)})"
+
+
+def run_first_look(repo: str, sha: str, key: str, token: str, url: str, server: str, event: dict) -> int:
+    workdir = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "privacy-automated-first-look")
+    try:
+        os.makedirs(workdir, exist_ok=True)
+        git("init", "-q", cwd=workdir)
+        extra = ["-c", f"http.extraheader={github_auth_header(token)}"] if token else []
+        git(*extra, "fetch", "-q", "--depth=1", "--no-tags", f"{server}/{repo}.git", sha, cwd=workdir)
+        git("checkout", "-q", "FETCH_HEAD", cwd=workdir)
+    except subprocess.CalledProcessError as e:
+        summary(f"Privacy Automated Preflight: the first look could not read {repo} ({(e.stderr or '').strip()}). "
+                "Nothing was sent.")
+        return 1
+    found, read, skipped = first_look(workdir)
+    owners_text = next((t for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+                        if os.path.isfile(os.path.join(workdir, p))
+                        and (t := open(os.path.join(workdir, p), encoding="utf-8", errors="replace").read())), None)
+    dropped = drop_values(found)
+    if dropped:
+        print("Left out, as they look like values, not names: " + "; ".join(sorted(set(dropped))) + ".")
+    repo_info = event.get("repository") or {}
+    body = request_body(found, repository=repo, change=0, commit=sha, base="", rules=parse_codeowners(owners_text),
+                        topics=[str(t) for t in repo_info.get("topics") or []],
+                        public=not bool(repo_info.get("private", True)), limit=None)
+    body["first_look"] = {"files_read": read, "files_skipped": skipped}
+    body.pop("left_out", None)
+    body.pop("base", None)
+    parts = pieces(body)
+    print("What leaves GitHub (the whole request, apart from the key, in "
+          f"{len(parts)} piece{'s' if len(parts) != 1 else ''}):")
+    answer: dict = {}
+    failed = 0
+    for part in parts:
+        print(json.dumps(part, indent=2))
+        for attempt in range(3):
+            try:
+                answer = send(url, key, part)
+                break
+            except NoAnswer as e:
+                print(f"Piece {part['piece']} of {part['pieces']}: Privacy Automated did not answer ({e}).")
+                if attempt == 2:
+                    failed += 1
+    counts = answer.get("counts") or {}
+    head = (f"Privacy Automated Preflight: first look at {repo} done. Read {read} files and {skipped_words(skipped)}. ")
+    if failed:
+        summary(head + f"{failed} of {len(parts)} pieces could not be sent; run the first look again to send them. "
+                "Nothing in your register changes.")
+        return 1
+    summary(head + f"Found {counts.get('vendors', 0)} vendors, {counts.get('kinds', 0)} kinds of data and "
+            f"{counts.get('countries', 0)} countries. Your privacy lead sees them in Privacy Automated. Nothing in "
+            "your register changes.")
+
+    def link(path: str) -> str:
+        return f"[`{path}`]({server}/{repo}/blob/{sha}/{path})"
+
+    for kind in ("packages", "keys", "hosts", "fields", "regions"):
+        table = getattr(found, kind)
+        if not table:
+            continue
+        summary(f"\n**{FROM_WORDS[kind]}**")
+        for name, paths in sorted(table.items(), key=lambda kv: str(kv[0]))[:200]:
+            shown = "/".join(name) if isinstance(name, tuple) else name
+            summary(f"- `{shown}` in " + ", ".join(link(p) for p in sorted(paths)[:3]))
+    return 0
+
+
+FROM_WORDS = {"keys": "Key names", "hosts": "Web addresses", "packages": "Packages", "fields": "Field names",
+              "regions": "Cloud regions"}
+
+
+# --- The run --------------------------------------------------------------------------------------------------------
 
 
 def main() -> int:
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
-    pr = event.get("pull_request")
-    if not pr:
-        summary("Privacy Automated Preflight runs on proposed changes (pull requests) only. Nothing was checked.")
-        return 0
     repo = os.environ["GITHUB_REPOSITORY"]
-    number, head, base = int(pr["number"]), pr["head"]["sha"], pr["base"]["sha"]
     key = os.environ.get("PRIVACY_AUTOMATED_KEY", "").strip()
     token = os.environ.get("GITHUB_TOKEN", "")
     url = os.environ.get("PRIVACY_AUTOMATED_URL", "").strip() or DEFAULT_URL
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    pr = event.get("pull_request")
+    if not pr:
+        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            if not key:
+                summary("Privacy Automated Preflight: the first look needs the secret PRIVACY_AUTOMATED_KEY. "
+                        "Nothing was sent.")
+                return 1
+            return run_first_look(repo, os.environ["GITHUB_SHA"], key, token, url, server, event)
+        summary("Privacy Automated Preflight runs on proposed changes (pull requests), and as a first look when "
+                "started by hand. Nothing was checked.")
+        return 0
+    number, head, base = int(pr["number"]), pr["head"]["sha"], pr["base"]["sha"]
 
     def fail(reason: str) -> int:
         note = (f"**Privacy Automated could not check this change:** {reason}. Nothing is blocked. "
@@ -574,15 +866,19 @@ def main() -> int:
         return 0
     if not key:
         return fail("the secret PRIVACY_AUTOMATED_KEY is not set in this repository")
+    workdir = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "privacy-automated-change")
+    source = GitHubChange(repo, number, base, head, token)
     try:
-        merge_base = git("merge-base", base, head).strip()
-        diff = git("diff", "--unified=0", "--no-color", "--no-ext-diff", f"{merge_base}..{head}")
-    except subprocess.CalledProcessError:
-        return fail("the change could not be read (check the repository out with fetch-depth: 0)")
-    revs = {"base": merge_base, "head": head}
-    found = read_change(diff, lambda which, path: git_show(revs[which], path))
-    rules = parse_codeowners(next((t for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
-                                   if (t := git_show(head, p)) is not None), None))
+        found, used = read_from(source, lambda: TwoCommits(f"{server}/{repo}.git", github_auth_header(token),
+                                                           source.merge_base(), head, workdir))
+    except (subprocess.CalledProcessError, urllib.error.URLError, OSError) as e:
+        print(f"Reading the change failed: {e}")
+        return fail("the change could not be read")
+    print(f"How it read the change: {used.how}.")
+    merge_base = getattr(used, "base", base)
+    owners_text = next((t for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+                        if (t := used.show("head", p)) is not None), None)
+    rules = parse_codeowners(owners_text)
     dropped = drop_values(found)
     if dropped:
         return fail("this change holds " + "; ".join(sorted(set(dropped))) + ", where a name should be. "
