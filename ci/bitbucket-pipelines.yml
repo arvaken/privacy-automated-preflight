@@ -1,0 +1,27 @@
+# Privacy Automated Preflight for Bitbucket: merge these into your bitbucket-pipelines.yml.
+# It reads the names a pull request adds and sends only those names to Privacy Automated.
+# Repository variables (Repository settings > Pipelines > Repository variables, secured):
+#   PRIVACY_AUTOMATED_KEY              your Preflight key
+#   PRIVACY_AUTOMATED_BITBUCKET_TOKEN  a repository access token with the scope "Pull requests: Write", to write one
+#                                      comment on the pull request. Without it the note is in the job log only.
+# First look: Pipelines > Run pipeline > custom: privacy-automated-first-look.
+definitions:
+  steps:
+    - step: &preflight
+        name: Privacy Automated Preflight
+        image: python:3.12
+        max-time: 15
+        script:
+          - curl -fsSL -o /tmp/preflight.py https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.3.0/preflight.py
+          - echo "3732b3dae039c319b2a30baf1c37db5ad76c87225ed2d402ae5d315a4a842e41  /tmp/preflight.py" | sha256sum -c -
+          - python3 /tmp/preflight.py
+pipelines:
+  pull-requests:
+    '**':
+      - step: *preflight
+  custom:
+    privacy-automated-first-look:
+      - variables:
+          - name: PRIVACY_AUTOMATED_FIRST_LOOK
+            default: "1"
+      - step: *preflight

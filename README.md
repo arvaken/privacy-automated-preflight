@@ -28,3 +28,17 @@ nothing away. It sees changes proposed after you install it. What is already in 
 in a first look, which you run yourself. Changes proposed
 from a fork outside your organisation are not checked: GitHub does not give them your secrets. The check's summary
 says so.
+
+## GitLab, Bitbucket and Azure DevOps
+
+The same script runs as one step of your pipeline. It reads the change from the pipeline's own checkout, sends the
+same names, and writes its note on the merge or pull request. Each file below says which variables to set.
+
+| Host | File | The note is written with |
+|---|---|---|
+| GitLab | [`ci/gitlab-ci.yml`](ci/gitlab-ci.yml): add the job to your `.gitlab-ci.yml` | a project access token you give it, `PRIVACY_AUTOMATED_GITLAB_TOKEN` |
+| Bitbucket | [`ci/bitbucket-pipelines.yml`](ci/bitbucket-pipelines.yml): merge into your `bitbucket-pipelines.yml` | a repository access token you give it, `PRIVACY_AUTOMATED_BITBUCKET_TOKEN` |
+| Azure DevOps | [`ci/azure-pipelines.yml`](ci/azure-pipelines.yml): add it as a pipeline and a build validation policy | the pipeline's own token, once its Build Service may contribute to pull requests |
+
+Without a token to write with, the note is in the job log only. Each file fetches this script at a fixed version and
+checks its SHA-256 before running it.

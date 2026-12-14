@@ -18,14 +18,20 @@ Privacy Automated answers with the note. File names never leave GitHub: the note
 ``{{where:<kind>:<name>}}`` and this script fills in the file links itself.
 
 How it reads (0.2.0, founder PF-3 Q7): it asks the code host's own interface for the change, so no history is
-downloaded. Each host supplies its own reader (``ChangeSource``); GitHub's is here, and GitLab, Bitbucket or Azure
-DevOps can each add theirs. Where a host's interface cannot give the whole change (GitHub stops at 3,000 files and
+downloaded. Each host supplies its own reader (``ChangeSource``). Where a host's interface cannot give the whole change (GitHub stops at 3,000 files and
 leaves out a very large file's lines), every host falls back to fetching just the two commits it needs.
 
 The first look (founder, PF-3 Q8): run by hand (``workflow_dispatch``), it reads the names in the whole repository as
 it stands, from one fetched commit, skipping lock files and copied-in code, and sends them in pieces.
 
-Standard library only, Python 3.9 or later, and the ``git`` command the GitHub runner already has.
+On GitLab, Bitbucket and Azure DevOps (0.3.0, seventh build) it runs as a step of the pipeline, reads the change
+from the pipeline's own checkout, and writes its note on the merge or pull request with a token the customer gives it
+(or, without one, in the job log only). The repository's name is sent with its host.
+
+Since 0.3.0 it also reads a change's infrastructure files (Terraform, CloudFormation/SAM) for new ways out for an AI
+agent: the kind of path, and the names of the actions, roles or keys that open it.
+
+Standard library only, Python 3.9 or later, and the ``git`` command every runner already has.
 """
 
 from __future__ import annotations
@@ -38,10 +44,11 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MARK = "<!-- privacy-automated-preflight -->"
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
 WAIT_AT_MOST = 120  # seconds in all spent waiting when Privacy Automated says "slow down" (a note within 2 minutes)
@@ -60,12 +67,16 @@ class Found:
     packages: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     fields: dict[str, set[str]] = field(default_factory=dict)
     regions: dict[tuple[str, str, str], set[str]] = field(default_factory=dict)
+    # what the change adds to each piece of compute (Plan: Seventh build): names only, with the file kept here
+    reach: list[dict] = field(default_factory=list)
+    reach_unread: int = 0      # parts of the change's infrastructure files that could not be read
 
     def add(self, kind: str, name, path: str) -> None:
         getattr(self, kind).setdefault(name, set()).add(path)
 
     def empty(self) -> bool:
-        return not (self.keys or self.hosts or self.packages or self.fields or self.regions)
+        return not (self.keys or self.hosts or self.packages or self.fields or self.regions or self.reach
+                    or self.reach_unread)
 
 
 def added_lines(diff: str) -> dict[str, list[str]]:
@@ -134,7 +145,8 @@ SCHEMA_WORDS = {"properties", "type", "items", "required", "components", "schema
 
 # Regions. AWS is read with the kind of store set up near it; Google Cloud is sent as seen.
 AWS_REGION = re.compile(r"\b((?:us|eu|ap|ca|sa|me|af|il|mx)-(?:north|south|east|west|central|northeast|southeast|northwest|southwest)-\d)\b")
-GCP_REGION = re.compile(r"\b((?:asia|europe|us|northamerica|southamerica|australia|me|africa)-(?:north|south|east|west|central|northeast|southeast|northwest|southwest)\d)\b")
+GCP_REGION = re.compile(r"\b((?:asia|europe|us|northamerica|southamerica|australia|me|africa)-(?:north|south|east|west|central|northeast|southeast|northwest|southwest)\d{1,2})\b")
+AZURE_LOCATION = re.compile(r"""\blocation\s*[=:]\s*["']([A-Za-z][A-Za-z0-9 ]{2,30})["']""")
 INFRA_FILE = re.compile(r"\.(tf|tfvars|hcl|ya?ml|json|ts|py|go)$", re.I)
 DATABASE_WORDS = re.compile(r"aws_db_instance|aws_rds_cluster|aws_dynamodb_table|aws_docdb|aws_redshift|aws_neptune|"
                             r"aws_elasticache|AWS::RDS::|AWS::DynamoDB::|AWS::DocDB::|AWS::Redshift::|DatabaseInstance|"
@@ -230,6 +242,9 @@ def read_regions(path: str, lines: list[str], found: Found) -> None:
         found.add("regions", ("aws", m.group(1), kind), path)
     for m in GCP_REGION.finditer(text):
         found.add("regions", ("gcp", m.group(1), kind), path)
+    if "azurerm_" in text or "Microsoft." in text:   # an Azure location, in the form Azure names it (westeurope)
+        for m in AZURE_LOCATION.finditer(text):
+            found.add("regions", ("azure", "".join(m.group(1).split()).lower(), kind), path)
 
 
 def npm_deps(text: str | None) -> set[str]:
@@ -303,7 +318,550 @@ def read_packages(path: str, before: str | None, after: str | None, found: Found
         found.add("packages", p, path)
 
 
-def read_change(diff: str, show_file=lambda rev, path: None) -> Found:
+# --- New ways out for an AI agent (Plan: Seventh build) ---------------------------------------------------------------
+#
+# Infrastructure files (Terraform on AWS, Google Cloud and Azure; AWS's own CloudFormation and SAM) are read whole, as
+# they stand at both ends of the change, here on the runner. For each piece of compute it finds the identity it runs
+# as, what that identity is let do, the settings it holds and whether it sits in a private network; what the head has
+# and the base had not is what the change adds. Only NAMES leave: the agent's name as written in the code, the kind of
+# path, and the names that make it (an action like s3:GetObject, a role like roles/aiplatform.user, a setting's name).
+# Never a value, a bucket's or table's name, a policy's text or a file name.
+
+PATH_KINDS = ("own_calls", "another_identity", "outside_key", "open_internet", "model")
+
+# AWS actions, by the kind of path they open
+AWS_DATA = re.compile(r"^(s3|dynamodb|rds|rds-data|rds-db|redshift-data|es|aoss):", re.I)
+AWS_SECRET = re.compile(r"^(secretsmanager:GetSecretValue|ssm:GetParameters?|secretsmanager:\*|ssm:\*)$", re.I)
+AWS_IDENTITY = re.compile(r"^(sts:AssumeRole\w*|sts:\*|iam:PassRole|iam:\*)$", re.I)
+AWS_MODEL = re.compile(r"^(bedrock:(InvokeModel\w*|Converse\w*|InvokeAgent|InvokeFlow|\*)|bedrock-agentcore:Invoke\w*)$",
+                       re.I)
+# A grant of everything counts as every kind of path a grant can open (founder, 14 Dec 2026, change 2)
+EVERY_PATH = ("own_calls", "another_identity", "outside_key", "model")
+AWS_ADMIN = {"*", "AdministratorAccess", "PowerUserAccess"}
+AWS_MANAGED = {"AdministratorAccess": ["AdministratorAccess"], "PowerUserAccess": ["PowerUserAccess"], "AmazonS3FullAccess": ["s3:*"],
+               "AmazonS3ReadOnlyAccess": ["s3:GetObject"], "AmazonDynamoDBFullAccess": ["dynamodb:*"],
+               "AmazonDynamoDBReadOnlyAccess": ["dynamodb:GetItem"], "AmazonRDSDataFullAccess": ["rds-data:*"],
+               "AmazonBedrockFullAccess": ["bedrock:*"], "AmazonBedrockLimitedAccess": ["bedrock:InvokeModel"],
+               "SecretsManagerReadWrite": ["secretsmanager:*"]}
+# Google Cloud roles
+GCP_DATA = re.compile(r"^roles/(storage|bigquery|datastore|firestore|cloudsql|spanner|bigtable|alloydb)\.", re.I)
+GCP_SECRET = re.compile(r"^roles/secretmanager\.(secretAccessor|admin)$", re.I)
+GCP_IDENTITY = re.compile(r"^roles/iam\.(serviceAccountUser|serviceAccountTokenCreator|workloadIdentityUser)$", re.I)
+GCP_MODEL = re.compile(r"^roles/(aiplatform\.(user|admin|endpointUser|expressUser)|ml\.developer)$", re.I)
+GCP_ALL = re.compile(r"^roles/(owner|editor)$", re.I)
+# Azure built-in roles
+AZ_DATA = re.compile(r"^(Storage (Blob|Table|Queue|File) Data .*|Cosmos DB .*|DocumentDB Account Contributor|"
+                     r"SQL DB Contributor|Azure Service Bus Data .*|Search Index Data .*)$", re.I)
+AZ_SECRET = re.compile(r"^Key Vault (Secrets (User|Officer)|Administrator)$", re.I)
+AZ_IDENTITY = re.compile(r"^Managed Identity Operator$", re.I)
+AZ_MODEL = re.compile(r"^(Cognitive Services (OpenAI )?(User|Contributor)|Azure AI (User|Developer)|"
+                      r"Azure AI Inference Deployment Operator)$", re.I)
+AZ_ALL = re.compile(r"^(Owner|Contributor)$", re.I)
+
+# Compute that may be an agent, and kinds that are always one
+TF_COMPUTE = {
+    "aws_lambda_function": ("aws", "function"), "aws_bedrockagent_agent": ("aws", "bedrock agent"),
+    "aws_bedrockagentcore_agent_runtime": ("aws", "agentcore runtime"),
+    "google_cloudfunctions2_function": ("gcp", "function"), "google_cloudfunctions_function": ("gcp", "function"),
+    "google_cloud_run_v2_service": ("gcp", "cloud run service"), "google_cloud_run_service": ("gcp", "cloud run service"),
+    "google_vertex_ai_reasoning_engine": ("gcp", "reasoning engine"),
+    "azurerm_linux_function_app": ("azure", "function app"), "azurerm_windows_function_app": ("azure", "function app"),
+    "azurerm_function_app_flex_consumption": ("azure", "function app"), "azurerm_container_app": ("azure", "container app"),
+    "azurerm_linux_web_app": ("azure", "web app"), "azurerm_windows_web_app": ("azure", "web app"),
+}
+ALWAYS_AGENT = {"bedrock agent", "agentcore runtime", "reasoning engine"}
+NAME_ATTR = {"aws_lambda_function": "function_name", "aws_bedrockagent_agent": "agent_name",
+             "aws_bedrockagentcore_agent_runtime": "agent_runtime_name"}
+INTERNET_TF = {"aws_nat_gateway", "aws_internet_gateway", "aws_egress_only_internet_gateway", "google_compute_router_nat",
+               "azurerm_nat_gateway"}
+CFN_COMPUTE = {"AWS::Lambda::Function": "function", "AWS::Serverless::Function": "function",
+               "AWS::Bedrock::Agent": "bedrock agent", "AWS::BedrockAgentCore::Runtime": "agentcore runtime"}
+CFN_INTERNET = {"AWS::EC2::NatGateway", "AWS::EC2::InternetGateway", "AWS::EC2::EgressOnlyInternetGateway"}
+SETTING_KEY = re.compile(r"(key|token|secret|password|dsn|api|credential)", re.I)
+
+
+def _blocks(text: str, start: re.Pattern) -> list[tuple[re.Match, str]]:
+    """Each match of ``start`` (ending at an opening brace) with the body up to its matching closing brace. Strings
+    and comments are stepped over, so a brace inside them does not count."""
+    out = []
+    for m in start.finditer(text):
+        i, depth, n = m.end(), 1, len(text)
+        while i < n and depth:
+            c = text[i]
+            if c == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    i += 2 if text[i] == "\\" else 1
+            elif c == "#" or (c == "/" and text[i:i + 2] == "//"):
+                while i < n and text[i] != "\n":
+                    i += 1
+            elif c == "<" and text[i:i + 2] == "<<":       # a heredoc: skip to its closing word
+                hm = re.match(r"<<-?\s*([A-Z_]+)\n", text[i:])
+                if hm:
+                    end = re.search(rf"^\s*{hm.group(1)}\s*$", text[i + hm.end():], re.M)
+                    i += hm.end() + (end.end() if end else 0)
+                    continue
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            i += 1
+        out.append((m, text[m.end():i - 1]))
+    return out
+
+
+TF_RESOURCE = re.compile(r'^\s*(resource|data)\s+"([A-Za-z0-9_]+)"\s+"([A-Za-z0-9_-]+)"\s*\{', re.M)
+
+
+def _tf_string(body: str, attr: str) -> str | None:
+    m = re.search(rf'^\s*{attr}\s*=\s*"([^"$]*)"\s*$', body, re.M)
+    return m.group(1) if m else None
+
+
+def _ref(body: str, attr: str) -> list[tuple[str, str]]:
+    """The resources an attribute refers to: [(type, label)]."""
+    m = re.search(rf"^\s*{attr}\s*=\s*(.+)$", body, re.M)
+    if not m:
+        return []
+    return re.findall(r"\b((?:aws|google|azurerm)_[a-z0-9_]+)\.([A-Za-z0-9_-]+)", m.group(1))
+
+
+def _statement_actions(text: str) -> list[str]:
+    """The action names an IAM policy text allows (jsonencode, a policy document data source, or JSON), leaving out
+    a statement whose effect is Deny."""
+    out: list[str] = []
+    for m in re.finditer(r'["\']?(Action|actions|NotAction|not_actions)["\']?\s*[=:]\s*(\[[^\]]*\]|"[^"]*")', text):
+        # the enclosing object: back to its unmatched opening brace
+        depth, i = 0, m.start()
+        while i > 0:
+            i -= 1
+            if text[i] == "}":
+                depth += 1
+            elif text[i] == "{":
+                if depth == 0:
+                    break
+                depth -= 1
+        j, depth = m.end(), 0
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                if depth == 0:
+                    break
+                depth -= 1
+            j += 1
+        obj = text[i:j]
+        if re.search(r'["\']?(Effect|effect)["\']?\s*[=:]\s*["\']Deny["\']', obj):
+            continue
+        if m.group(1) in ("NotAction", "not_actions"):
+            out.append("*")                 # every action but some: counts as everything
+            continue
+        out += re.findall(r'"([A-Za-z0-9-]+:[A-Za-z0-9*]+|\*)"', m.group(2))
+    return out
+
+
+def _aws_paths(actions: list[str]) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for a in actions:
+        if a in AWS_ADMIN:
+            for p in EVERY_PATH:
+                out.setdefault(p, set()).add(a)
+            continue
+        if AWS_DATA.match(a):
+            out.setdefault("own_calls", set()).add(a)
+        if AWS_SECRET.match(a):
+            out.setdefault("outside_key", set()).add(a)
+        if AWS_IDENTITY.match(a):
+            out.setdefault("another_identity", set()).add(a)
+        if AWS_MODEL.match(a):
+            out.setdefault("model", set()).add(a)
+    return out
+
+
+def _role_paths(cloud: str, role: str) -> dict[str, set[str]]:
+    if cloud == "gcp":
+        pats = (("own_calls", GCP_DATA), ("outside_key", GCP_SECRET), ("another_identity", GCP_IDENTITY),
+                ("model", GCP_MODEL))
+        every = GCP_ALL
+    else:
+        pats = (("own_calls", AZ_DATA), ("outside_key", AZ_SECRET), ("another_identity", AZ_IDENTITY),
+                ("model", AZ_MODEL))
+        every = AZ_ALL
+    out: dict[str, set[str]] = {}
+    if every.match(role):
+        for p in EVERY_PATH:
+            out.setdefault(p, set()).add(role)
+    for p, pat in pats:
+        if pat.match(role):
+            out.setdefault(p, set()).add(role)
+    return out
+
+
+def _merge(a: dict[str, set[str]], b: dict[str, set[str]]) -> None:
+    for k, v in b.items():
+        a.setdefault(k, set()).update(v)
+
+
+def _settings(body: str) -> set[str]:
+    """Names of the settings a piece of compute holds (environment variables, app settings), that look like a key."""
+    names: set[str] = set()
+    for _m, inner in _blocks(body, re.compile(r"\b(variables|environment_variables|app_settings)\s*=\s*\{")):
+        names.update(re.findall(r'^\s*"?([A-Za-z_][A-Za-z0-9_.-]*)"?\s*=', inner, re.M))
+    for _m, inner in _blocks(body, re.compile(r"\benv\s*\{")):
+        n = re.search(r'^\s*name\s*=\s*"([A-Za-z_][A-Za-z0-9_.-]*)"', inner, re.M)
+        if n:
+            names.add(n.group(1))
+    return {n for n in names if SETTING_KEY.search(n)}
+
+
+@dataclass
+class Compute:
+    cloud: str
+    kind: str
+    name: str
+    holders: set[tuple[str, str]] = field(default_factory=set)
+    paths: dict[str, set[str]] = field(default_factory=dict)
+    private_network: bool = False
+    extra_identity: bool = False
+
+
+UNREADABLE_POLICY = re.compile(r"^\s*(file|templatefile)\(|^\s*(var|local|module)\.|^\s*data\.(?!aws_iam_policy_document)")
+
+
+def read_terraform(text: str) -> tuple[dict[tuple[str, str], Compute], bool]:
+    """Every piece of compute in a set of Terraform files, keyed by (type, label), with what its identity is let do;
+    and whether the files set up a route out to the internet."""
+    out, internet, _unread = read_terraform_parts(text)
+    return out, internet
+
+
+def read_terraform_parts(text: str) -> tuple[dict[tuple[str, str], Compute], bool, set[tuple[str, ...]]]:
+    """As read_terraform, and the parts it could not read: a policy whose text is not in the files, a policy attached
+    by an address it cannot read, a module, and a grant it can neither tie to a piece of compute nor rule out."""
+    unread: set[tuple[str, ...]] = {("module", m) for m in re.findall(r'^\s*module\s+"([^"]+)"', text, re.M)}
+    res: dict[tuple[str, str], str] = {}
+    kinds: dict[tuple[str, str], str] = {}
+    for m, body in _blocks(text, TF_RESOURCE):
+        key = (m.group(2), m.group(3)) if m.group(1) == "resource" else ("data." + m.group(2), m.group(3))
+        res[key] = body
+        kinds[key] = m.group(1)
+    internet = any(t in INTERNET_TF for t, _ in res) or any(
+        t in ("aws_security_group", "aws_security_group_rule", "aws_vpc_security_group_egress_rule")
+        and (t == "aws_vpc_security_group_egress_rule" or re.search(r'(egress|type\s*=\s*"egress")', b))
+        and ("0.0.0.0/0" in b or "::/0" in b)
+        for (t, _), b in res.items()) or any(
+        t == "azurerm_network_security_rule" and re.search(r'direction\s*=\s*"Outbound"', b)
+        and re.search(r'destination_address_prefix\s*=\s*"(Internet|\*)"', b) for (t, _), b in res.items())
+    # what each AWS role, policy and policy document allows
+    doc_actions = {lab: _statement_actions(b) for (t, lab), b in res.items() if t == "data.aws_iam_policy_document"}
+
+    def policy_text_actions(b: str, attr: str = "policy", part: tuple[str, ...] | None = None) -> list[str]:
+        acts = []
+        v = re.search(rf"^\s*{attr}\s*=\s*(.*)$", b, re.M)
+        if part and v and UNREADABLE_POLICY.search(v.group(1)):
+            unread.add(part)
+        for t, lab in _ref(b, attr):
+            if t == "aws_iam_policy_document":
+                acts += doc_actions.get(lab, [])
+        m = re.search(rf"^\s*{attr}\s*=\s*", b, re.M)
+        if m:
+            acts += _statement_actions(b[m.start():])
+        return acts
+
+    policy_actions = {lab: policy_text_actions(b, part=("policy", t, lab)) for (t, lab), b in res.items()
+                      if t == "aws_iam_policy"}
+    role_actions: dict[str, list[str]] = {}
+    for (t, lab), b in res.items():
+        if t == "aws_iam_role":
+            acts = []
+            for _m, inner in _blocks(b, re.compile(r"\binline_policy\s*\{")):
+                acts += policy_text_actions(inner, part=("policy", t, lab))
+            for name in re.findall(r"arn:aws:iam::aws:policy/(?:[\w-]+/)*([\w-]+)", b):
+                acts += AWS_MANAGED.get(name, [])
+            role_actions.setdefault(lab, []).extend(acts)
+    for (t, _lab), b in res.items():
+        roles = [r for typ, r in _ref(b, "role") if typ == "aws_iam_role"]
+        if t in ("aws_iam_role_policy", "aws_iam_role_policy_attachment") and not roles:
+            unread.add(("grant", t, _lab))         # a role named by a string or a variable: it cannot be followed
+        if t == "aws_iam_role_policy":
+            for r in roles:
+                role_actions.setdefault(r, []).extend(policy_text_actions(b, part=("policy", t, _lab)))
+        elif t == "aws_iam_role_policy_attachment":
+            refs = [p for typ, p in _ref(b, "policy_arn") if typ == "aws_iam_policy"]
+            if not refs and not re.search(r"arn:aws:iam::aws:policy/", b):
+                unread.add(("policy", t, _lab))   # a policy attached by its address alone: its text is elsewhere
+            acts = [a for p in refs for a in policy_actions.get(p, [])]
+            for name in re.findall(r"arn:aws:iam::aws:policy/(?:[\w-]+/)*([\w-]+)", b):
+                acts += AWS_MANAGED.get(name, [])
+            for r in roles:
+                role_actions.setdefault(r, []).extend(acts)
+    # Google Cloud and Azure grants, by the identity they name
+    grants: dict[tuple[str, str], dict[str, set[str]]] = {}
+    for (t, _lab), b in res.items():
+        if t.startswith("google_") and (t.endswith("_iam_member") or t.endswith("_iam_binding")):
+            role = _tf_string(b, "role") or ""
+            members = re.findall(r"google_service_account\.([A-Za-z0-9_-]+)\.(?:email|member)", b)
+            if not members and _role_paths("gcp", role):
+                unread.add(("grant", t, _lab))     # a member named by a string or a variable
+            for sa in members:
+                _merge(grants.setdefault(("google_service_account", sa), {}), _role_paths("gcp", role))
+        if t == "azurerm_role_assignment":
+            role = _tf_string(b, "role_definition_name") or ""
+            if not _ref(b, "principal_id") and _role_paths("azure", role):
+                unread.add(("grant", t, _lab))
+            for typ, lab in _ref(b, "principal_id"):
+                _merge(grants.setdefault((typ, lab), {}), _role_paths("azure", role))
+    out: dict[tuple[str, str], Compute] = {}
+    for (t, lab), b in res.items():
+        if t not in TF_COMPUTE or kinds[(t, lab)] != "resource":
+            continue
+        cloud, kind = TF_COMPUTE[t]
+        name = _tf_string(b, NAME_ATTR.get(t, "name")) or lab
+        c = Compute(cloud, kind, name)
+        if cloud == "aws":
+            for typ, r in _ref(b, "role") + _ref(b, "agent_resource_role_arn") + _ref(b, "role_arn"):
+                if typ == "aws_iam_role":
+                    c.holders.add((typ, r))
+                    _merge(c.paths, _aws_paths(role_actions.get(r, [])))
+            c.private_network = bool(re.search(r"\bvpc_config\s*\{", b)) or bool(
+                re.search(r'network_mode\s*=\s*"VPC"', b))
+        elif cloud == "gcp":
+            for typ, sa in re.findall(r"\b(google_service_account)\.([A-Za-z0-9_-]+)\.(?:email|name|id)", b):
+                c.holders.add((typ, sa))
+                _merge(c.paths, grants.get((typ, sa), {}))
+            c.private_network = bool(re.search(r"\b(vpc_access|vpc_connector|network_interfaces)\b", b))
+        else:
+            c.holders.add((t, lab))
+            _merge(c.paths, grants.get((t, lab), {}))
+            ids = re.findall(r"azurerm_user_assigned_identity\.([A-Za-z0-9_-]+)\.id", b)
+            for u in ids:
+                c.holders.add(("azurerm_user_assigned_identity", u))
+                _merge(c.paths, grants.get(("azurerm_user_assigned_identity", u), {}))
+            itype = re.search(r'\bidentity\s*\{[^}]*type\s*=\s*"([^"]+)"', b)
+            c.extra_identity = bool(itype and "SystemAssigned" in itype.group(1) and "UserAssigned" in itype.group(1)) \
+                or len(ids) > 1
+            if c.extra_identity:
+                c.paths.setdefault("another_identity", set()).add("UserAssigned")
+            c.private_network = bool(re.search(r"\b(virtual_network_subnet_id|infrastructure_subnet_id)\b", b))
+        for s in _settings(b):
+            c.paths.setdefault("outside_key", set()).add(s)
+        out[(t, lab)] = c
+    # a tool given to a Bedrock agent (an action group) is a new way out for that agent
+    for (t, _lab), b in res.items():
+        if t == "aws_bedrockagent_agent_action_group":
+            tool = _tf_string(b, "action_group_name") or _lab
+            for typ, a in _ref(b, "agent_id"):
+                if (typ, a) in out:
+                    out[(typ, a)].paths.setdefault("outside_key", set()).add(f"tool:{tool}")
+    # a grant to an identity no piece of compute here runs as: it may be an agent's elsewhere, so it is not ruled out
+    held = {h for c in out.values() for h in c.holders}
+    for r, acts in role_actions.items():
+        if _aws_paths(acts) and ("aws_iam_role", r) not in held:
+            unread.add(("grant", "aws_iam_role", r))
+    for ident, paths in grants.items():
+        if paths and ident not in held:
+            unread.add(("grant", *ident))
+    return out, internet, unread
+
+
+def _cfn_doc(text: str) -> dict | None:
+    """A CloudFormation or SAM template's resources as {logical id: (type, body text)}: JSON parsed whole, YAML read
+    by indentation (no outside parts), each resource's body kept as text."""
+    s = text.lstrip()
+    if s.startswith("{"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return None
+        return {k: (v.get("Type", ""), json.dumps(v)) for k, v in (doc.get("Resources") or {}).items()
+                if isinstance(v, dict)}
+    lines = text.splitlines()
+    try:
+        start = next(i for i, ln in enumerate(lines) if re.match(r"^Resources:\s*$", ln))
+    except StopIteration:
+        return None
+    out: dict[str, tuple[str, str]] = {}
+    cur, body, indent = None, [], None
+    for ln in lines[start + 1:]:
+        if ln.strip() == "" or ln.lstrip().startswith("#"):
+            continue
+        if not ln.startswith(" "):
+            break
+        ind = len(ln) - len(ln.lstrip())
+        if indent is None:
+            indent = ind
+        if ind == indent:
+            if cur:
+                out[cur] = ("", "\n".join(body))
+            cur, body = ln.strip().rstrip(":"), []
+        else:
+            body.append(ln)
+    if cur:
+        out[cur] = ("", "\n".join(body))
+    for k, (_t, b) in list(out.items()):
+        m = re.search(r"^\s*Type:\s*['\"]?([\w:]+)", b, re.M)
+        out[k] = (m.group(1) if m else "", b)
+    return out
+
+
+def _cfn_refs(text: str) -> set[str]:
+    refs = set(re.findall(r"!(?:Ref|GetAtt)\s+([A-Za-z0-9]+)", text))
+    refs |= set(re.findall(r'"(?:Ref|Fn::GetAtt)"\s*:\s*\[?\s*"([A-Za-z0-9]+)', text))
+    refs |= set(re.findall(r"Fn::GetAtt:\s*\[\s*([A-Za-z0-9]+)", text))
+    return refs
+
+
+def read_cloudformation(text: str) -> tuple[dict[tuple[str, str], Compute], bool]:
+    out, internet, _unread = read_cloudformation_parts(text)
+    return out, internet
+
+
+def read_cloudformation_parts(text: str) -> tuple[dict[tuple[str, str], Compute], bool, set[tuple[str, ...]]]:
+    res = _cfn_doc(text)
+    if not res:
+        return {}, False, {("file",)}
+    internet = any(t in CFN_INTERNET for t, _ in res.values()) or any(
+        (t == "AWS::EC2::SecurityGroupEgress" or (t == "AWS::EC2::SecurityGroup" and "SecurityGroupEgress" in b))
+        and ("0.0.0.0/0" in b or "::/0" in b) for t, b in res.values())
+    role_actions: dict[str, list[str]] = {}
+    for lid, (t, b) in res.items():
+        if t == "AWS::IAM::Role":
+            acts = _cfn_actions(b)
+            for name in re.findall(r"arn:aws:iam::aws:policy/(?:[\w-]+/)*([\w-]+)", b):
+                acts += AWS_MANAGED.get(name, [])
+            role_actions.setdefault(lid, []).extend(acts)
+        elif t in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+            m = re.search(r"Roles:\s*(.*?)(?:\n\s{0,6}\w+:|\Z)", b, re.S)
+            for r in _cfn_refs(m.group(1) if m else b):
+                role_actions.setdefault(r, []).extend(_cfn_actions(b))
+    out: dict[tuple[str, str], Compute] = {}
+    for lid, (t, b) in res.items():
+        if t not in CFN_COMPUTE:
+            continue
+        name_m = re.search(r"^\s*['\"]?(FunctionName|AgentName|AgentRuntimeName)['\"]?\s*:\s*['\"]?([A-Za-z0-9_.-]+)",
+                           b, re.M)
+        c = Compute("aws", CFN_COMPUTE[t], name_m.group(2) if name_m else lid)
+        role_m = re.search(r"^\s*['\"]?(Role|AgentResourceRoleArn|RoleArn)['\"]?\s*:(.*)$", b, re.M)
+        for r in _cfn_refs(role_m.group(2) if role_m else ""):
+            c.holders.add(("role", r))
+            _merge(c.paths, _aws_paths(role_actions.get(r, [])))
+        if t == "AWS::Serverless::Function":     # SAM: Policies on the function itself
+            _merge(c.paths, _aws_paths(_cfn_actions(b)))
+            for name in re.findall(r"^\s*-\s*(\w+Policy)\s*:", b, re.M):
+                c.paths.setdefault({"DynamoDBCrudPolicy": "own_calls", "DynamoDBReadPolicy": "own_calls",
+                                    "S3ReadPolicy": "own_calls", "S3CrudPolicy": "own_calls",
+                                    "AWSSecretsManagerGetSecretValuePolicy": "outside_key"}.get(name, "_"),
+                                   set()).add(name)
+            c.paths.pop("_", None)
+        c.private_network = "VpcConfig" in b
+        vm = re.search(r"Variables:\s*\n((?:\s{8,}.*\n?)+)", b)
+        if vm:
+            for n in re.findall(r"^\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?\s*:", vm.group(1), re.M):
+                if SETTING_KEY.search(n):
+                    c.paths.setdefault("outside_key", set()).add(n)
+        for g in re.findall(r"ActionGroupName['\"]?\s*:\s*['\"]?([A-Za-z0-9_.-]+)", b):
+            c.paths.setdefault("outside_key", set()).add(f"tool:{g}")
+        out[("cfn", lid)] = c
+    held = {h for c in out.values() for h in c.holders}
+    unread = {("grant", "role", r) for r, acts in role_actions.items() if _aws_paths(acts) and ("role", r) not in held}
+    return out, internet, unread
+
+
+def _cfn_actions(b: str) -> list[str]:
+    acts: list[str] = []
+    for blk in re.split(r"(?=^\s*-\s*(?:['\"]?)Effect)", b, flags=re.M):
+        if re.search(r"Effect['\"]?\s*:\s*['\"]?Deny", blk):
+            continue
+        m = re.search(r"Action['\"]?\s*:\s*(\[[^\]]*\]|['\"][^'\"]+['\"]|\n(?:\s+-\s*.+\n?)+)", blk)
+        if m:
+            acts += re.findall(r"['\"]?([A-Za-z0-9-]+:[A-Za-z0-9*]+|\*)['\"]?", m.group(1))
+    return acts
+
+
+TF_FILE = re.compile(r"\.tf$")
+CFN_FILE = re.compile(r"(template|cloudformation|cfn|sam|stack)[\w.-]*\.(ya?ml|json|template)$|\.template$", re.I)
+
+
+def is_cfn(text: str | None) -> bool:
+    return bool(text) and "AWS::" in text and ("AWSTemplateFormatVersion" in text or "Resources" in text)
+
+
+def _side(which: str, paths: list[str], show, list_dir) -> tuple[dict[tuple[str, str], Compute], set[str],
+                                                                  set[tuple[str, ...]]]:
+    """Every piece of compute at one end of the change, the modules that set up a route out to the internet, and the
+    parts that could not be read."""
+    computes: dict[tuple[str, str], Compute] = {}
+    internet: set[str] = set()
+    unread: set[tuple[str, ...]] = set()
+    tf_dirs = sorted({p.rsplit("/", 1)[0] if "/" in p else "" for p in paths if TF_FILE.search(p)})
+    for d in tf_dirs:
+        files = list_dir(which, d) if list_dir else None
+        if files is None:
+            files = [p for p in paths if TF_FILE.search(p) and (p.rsplit("/", 1)[0] if "/" in p else "") == d]
+        text = "\n".join(t for f in files if TF_FILE.search(f) and (t := show(which, f)))
+        found, out, parts = read_terraform_parts(text)
+        unread |= {(d, *x) for x in parts}
+        for (t, lab), c in found.items():
+            computes[(f"{d}:{t}", lab)] = c
+        if out:
+            internet.add(d)
+    for p in paths:
+        if TF_FILE.search(p):
+            continue
+        if not re.search(r"\.(ya?ml|json|template)$", p, re.I):
+            continue
+        text = show(which, p)
+        if not is_cfn(text):
+            continue
+        found, out, parts = read_cloudformation_parts(text or "")
+        unread |= {(p, *x) for x in parts}
+        for (t, lab), c in found.items():
+            computes[(f"{p}:{t}", lab)] = c
+        if out:
+            internet.add(p)
+    return computes, internet, unread
+
+
+def read_reach(paths: list[str], show, list_dir=None) -> list[dict]:
+    """What the change adds to each piece of compute: [{cloud, agent, agent_kind, new, path, via, files}]. ``via`` holds
+    names only. A piece of compute the change did not touch in any path is left out."""
+    return reach_parts(paths, show, list_dir)[0]
+
+
+def reach_parts(paths: list[str], show, list_dir=None) -> tuple[list[dict], int]:
+    """As read_reach, and how many parts the change adds that could not be read (founder, 14 Dec 2026, change 4)."""
+    head, net_head, unread_head = _side("head", paths, show, list_dir)
+    base, net_base, unread_base = _side("base", paths, show, list_dir)
+    first_file = {}
+    for p in reversed(paths):   # a Terraform module is linked by the first of its files the change touches
+        first_file[(p.rsplit("/", 1)[0] if "/" in p else "") if TF_FILE.search(p) else p] = p
+    out: list[dict] = []
+    for key, c in head.items():
+        b = base.get(key)
+        module = key[0].rsplit(":", 1)[0]
+        file = first_file.get(module, module)
+        added: dict[str, set[str]] = {}
+        for p, via in c.paths.items():
+            new = via - (b.paths.get(p, set()) if b else set())
+            if new:
+                added[p] = new
+        if c.private_network and module in net_head and module not in net_base:
+            added.setdefault("open_internet", set()).add("internet_route")
+        if b is not None and b.private_network and not c.private_network:
+            added.setdefault("open_internet", set()).add("left_private_network")
+        if b is None:
+            out.append({"cloud": c.cloud, "agent": c.name, "agent_kind": c.kind, "new": True,
+                        "agent_like": c.kind in ALWAYS_AGENT or "model" in c.paths,
+                        "path": "new_agent", "via": [], "file": file})
+            continue
+        for p, via in sorted(added.items()):
+            out.append({"cloud": c.cloud, "agent": c.name, "agent_kind": c.kind, "new": False,
+                        "agent_like": c.kind in ALWAYS_AGENT or "model" in c.paths,
+                        "path": p, "via": sorted(via)[:20], "file": file})
+    return out, len(unread_head - unread_base)
+
+
+def read_change(diff: str, show_file=lambda rev, path: None, list_dir=None) -> Found:
     """Everything the change adds, as names. ``show_file(rev, path)`` reads a manifest at the base ("base") or head
     ("head") of the change, here on the runner."""
     found = Found()
@@ -314,6 +872,9 @@ def read_change(diff: str, show_file=lambda rev, path: None) -> Found:
         read_regions(path, lines, found)
         if manifest_kind(path):
             read_packages(path, show_file("base", path), show_file("head", path), found)
+    infra = [p for p in added_lines(diff) if TF_FILE.search(p) or re.search(r"\.(ya?ml|json|template)$", p, re.I)]
+    if infra:
+        found.reach, found.reach_unread = reach_parts(infra, show_file, list_dir)
     return found
 
 
@@ -378,6 +939,9 @@ def request_body(found: Found, *, repository: str, change: int, commit: str, bas
         "regions": cap([{"cloud": c, "region": r, "store": s, "owners": owners(v)}
                         for (c, r, s), v in sorted(found.regions.items())]),
     }
+    if found.reach:   # names only: the file each was read from stays here (it fills the note's links)
+        names["reach"] = cap([{k: r[k] for k in ("cloud", "agent", "agent_kind", "new", "agent_like", "path", "via")}
+                              | {"owners": owners({r["file"]})} for r in found.reach])
     left_out = {k: n - (limit or 0) for k, n in (("keys", len(found.keys)), ("hosts", len(found.hosts)),
                                           ("packages", len(found.packages)), ("fields", len(found.fields)),
                                           ("regions", len(found.regions))) if limit and n > limit}
@@ -385,10 +949,12 @@ def request_body(found: Found, *, repository: str, change: int, commit: str, bas
             "public": public, "topics": list(topics or [])[:20], "names": names}
     if left_out:
         body["left_out"] = left_out
+    if found.reach_unread:
+        body["reach_unread"] = found.reach_unread
     return body
 
 
-WHERE = re.compile(r"\{\{where:(keys|hosts|packages|fields|regions):([^}]*)\}\}")
+WHERE = re.compile(r"\{\{where:(keys|hosts|packages|fields|regions|reach):([^}]*)\}\}")
 
 
 def fill_where(note: str, found: Found, link) -> str:
@@ -399,6 +965,8 @@ def fill_where(note: str, found: Found, link) -> str:
             return next((v for (r, n), v in table.items() if f"{r}/{n}" == name or n == name), set())
         if kind == "regions":
             return set().union(*[v for (c, r, s), v in table.items() if r == name]) if table else set()
+        if kind == "reach":
+            return {r["file"] for r in table if r["agent"] == name}
         return table.get(name, set())
 
     def one(m: re.Match) -> str:
@@ -527,6 +1095,12 @@ def write_note(repo: str, number: int, token: str, note: str | None) -> None:
         github("DELETE", f"/repos/{repo}/issues/comments/{ours['id']}", token)
 
 
+# Where each host keeps its owners file
+CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS", ".gitlab/CODEOWNERS",
+                    ".bitbucket/CODEOWNERS")
+HOST_WORDS = {"github": "GitHub", "gitlab": "GitLab", "bitbucket": "Bitbucket", "azure_devops": "Azure DevOps"}
+
+
 def summary(text: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
@@ -560,6 +1134,11 @@ class ChangeSource:
     def show(self, which: str, path: str) -> str | None:
         raise NotImplementedError
 
+    def list_dir(self, which: str, directory: str) -> list[str] | None:
+        """The files in one folder at the base or the head, or None where the host cannot list them (then only the
+        files the change touches are read)."""
+        return None
+
 
 def git(*args: str, cwd: str | None = None) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True, cwd=cwd).stdout
@@ -584,6 +1163,14 @@ class TwoCommits(ChangeSource):
             return git("show", f"{self.base if which == 'base' else self.head}:{path}", cwd=self.dir)
         except subprocess.CalledProcessError:
             return None
+
+    def list_dir(self, which: str, directory: str) -> list[str] | None:
+        ref = self.base if which == "base" else self.head
+        try:
+            out = git("ls-tree", "--name-only", f"{ref}:{directory}" if directory else ref, cwd=self.dir)
+        except subprocess.CalledProcessError:
+            return []
+        return [f"{directory}/{n}" if directory else n for n in out.splitlines()]
 
 
 GITHUB_MAX_FILES = 3000  # GitHub lists at most 3,000 files of a pull request
@@ -647,6 +1234,19 @@ class GitHubChange(ChangeSource):
             return None
 
 
+    def list_dir(self, which: str, directory: str) -> list[str] | None:
+        import urllib.parse
+
+        ref = self.base if which == "base" else self.head
+        try:
+            got = self.call("GET", f"/repos/{self.repo}/contents/{urllib.parse.quote(directory)}?ref={ref}", self.token)
+        except urllib.error.HTTPError:
+            return []
+        if not isinstance(got, list):
+            return []
+        return [str(f["path"]) for f in got if isinstance(f, dict) and f.get("type") == "file"]
+
+
 def github_auth_header(token: str) -> str | None:
     import base64
 
@@ -663,7 +1263,7 @@ def read_from(source: ChangeSource, fallback) -> tuple[Found, ChangeSource]:
         print(f"{e}; fetching the change's two commits instead.")
         source = fallback()
         diff = source.diff()
-    return read_change(diff, source.show), source
+    return read_change(diff, source.show, source.list_dir), source
 
 
 # --- The first look -------------------------------------------------------------------------------------------------
@@ -755,20 +1355,23 @@ def skipped_words(skipped: dict[str, int]) -> str:
     return f"skipped {sum(skipped.values())} ({', '.join(parts)})"
 
 
-def run_first_look(repo: str, sha: str, key: str, token: str, url: str, server: str, event: dict) -> int:
-    workdir = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "privacy-automated-first-look")
-    try:
-        os.makedirs(workdir, exist_ok=True)
-        git("init", "-q", cwd=workdir)
-        extra = ["-c", f"http.extraheader={github_auth_header(token)}"] if token else []
-        git(*extra, "fetch", "-q", "--depth=1", "--no-tags", f"{server}/{repo}.git", sha, cwd=workdir)
-        git("checkout", "-q", "FETCH_HEAD", cwd=workdir)
-    except subprocess.CalledProcessError as e:
-        summary(f"Privacy Automated Preflight: the first look could not read {repo} ({(e.stderr or '').strip()}). "
-                "Nothing was sent.")
-        return 1
+def run_first_look(repo: str, sha: str, key: str, token: str, url: str, server: str, event: dict, *,
+                   root: str | None = None, host: str = "github", link_to=None) -> int:
+    """The first look. On GitHub it fetches the one commit; elsewhere ``root`` is the pipeline's own checkout."""
+    workdir = root or os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "privacy-automated-first-look")
+    if root is None:
+        try:
+            os.makedirs(workdir, exist_ok=True)
+            git("init", "-q", cwd=workdir)
+            extra = ["-c", f"http.extraheader={github_auth_header(token)}"] if token else []
+            git(*extra, "fetch", "-q", "--depth=1", "--no-tags", f"{server}/{repo}.git", sha, cwd=workdir)
+            git("checkout", "-q", "FETCH_HEAD", cwd=workdir)
+        except subprocess.CalledProcessError as e:
+            summary(f"Privacy Automated Preflight: the first look could not read {repo} ({(e.stderr or '').strip()}). "
+                    "Nothing was sent.")
+            return 1
     found, read, skipped = first_look(workdir)
-    owners_text = next((t for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+    owners_text = next((t for p in CODEOWNERS_PATHS
                         if os.path.isfile(os.path.join(workdir, p))
                         and (t := open(os.path.join(workdir, p), encoding="utf-8", errors="replace").read())), None)
     dropped = drop_values(found)
@@ -779,10 +1382,12 @@ def run_first_look(repo: str, sha: str, key: str, token: str, url: str, server: 
                         topics=[str(t) for t in repo_info.get("topics") or []],
                         public=not bool(repo_info.get("private", True)), limit=None)
     body["first_look"] = {"files_read": read, "files_skipped": skipped}
+    if host != "github":
+        body["host"] = host
     body.pop("left_out", None)
     body.pop("base", None)
     parts = pieces(body)
-    print("What leaves GitHub (the whole request, apart from the key, in "
+    print(f"What leaves {HOST_WORDS[host]} (the whole request, apart from the key, in "
           f"{len(parts)} piece{'s' if len(parts) != 1 else ''}):")
     answer: dict = {}
     failed = 0
@@ -807,7 +1412,7 @@ def run_first_look(repo: str, sha: str, key: str, token: str, url: str, server: 
             "your register changes.")
 
     def link(path: str) -> str:
-        return f"[`{path}`]({server}/{repo}/blob/{sha}/{path})"
+        return link_to(path) if link_to else f"[`{path}`]({server}/{repo}/blob/{sha}/{path})"
 
     for kind in ("packages", "keys", "hosts", "fields", "regions"):
         table = getattr(found, kind)
@@ -827,7 +1432,7 @@ FROM_WORDS = {"keys": "Key names", "hosts": "Web addresses", "packages": "Packag
 # --- The run --------------------------------------------------------------------------------------------------------
 
 
-def main() -> int:
+def main_github() -> int:
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
     repo = os.environ["GITHUB_REPOSITORY"]
     key = os.environ.get("PRIVACY_AUTOMATED_KEY", "").strip()
@@ -876,8 +1481,7 @@ def main() -> int:
         return fail("the change could not be read")
     print(f"How it read the change: {used.how}.")
     merge_base = getattr(used, "base", base)
-    owners_text = next((t for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
-                        if (t := used.show("head", p)) is not None), None)
+    owners_text = next((t for p in CODEOWNERS_PATHS if (t := used.show("head", p)) is not None), None)
     rules = parse_codeowners(owners_text)
     dropped = drop_values(found)
     if dropped:
@@ -910,6 +1514,310 @@ def main() -> int:
         return 1
     return 0
 
+
+# --- GitLab, Bitbucket and Azure DevOps (seventh build) -------------------------------------------------------------
+#
+# The same reading and the same request on every host. What differs: where the change's two commits come from (the
+# pipeline's own checkout, deepened until the change's base is in it), the names each host gives a change, and where
+# the note is written. Without a token to write the note, the note goes to the job log only.
+
+
+def http(method: str, url: str, headers: dict[str, str], body: dict | None = None,
+         opener=urllib.request.urlopen) -> object:
+    req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "User-Agent": f"privacy-automated-preflight/{VERSION}", **headers})
+    with opener(req, timeout=30) as r:
+        raw = r.read()
+    return json.loads(raw) if raw else None
+
+
+def repository_name(*parts: str) -> str:
+    """A repository's name as Privacy Automated takes it: up to six parts of letters, digits, "_", "." and "-" (a
+    space in an Azure DevOps project's name becomes "-")."""
+    out = [re.sub(r"[^A-Za-z0-9_.-]+", "-", p.strip()).strip("-")[:100] for p in parts if p and p.strip()]
+    return "/".join(x for x in out if x)
+
+
+class Checkout(TwoCommits):
+    """The pipeline's own checkout. ``target`` is the branch the change goes into: its history is fetched, deeper
+    each time, until the change's base (the merge base) is in it. With ``merged``, HEAD is the host's merge of the
+    change into its target (Azure DevOps), and the base is HEAD's first parent."""
+
+    def __init__(self, workdir: str, *, target: str | None = None, merged_ref: str | None = None,
+                 auth_header: str | None = None):
+        self.dir = workdir
+        extra = ["-c", f"http.extraheader={auth_header}"] if auth_header else []
+
+        def fetch(*a: str) -> None:
+            git(*extra, "fetch", "-q", "--no-tags", *a, cwd=workdir)
+
+        self.head = git("rev-parse", "HEAD", cwd=workdir).strip()
+        shallow = git("rev-parse", "--is-shallow-repository", cwd=workdir).strip() == "true"
+        if merged_ref:
+            self.how = "read the host's merge of the change into its target"
+            if shallow:
+                fetch("--deepen=1", "origin", merged_ref)
+            parents = git("rev-list", "--parents", "-n", "1", self.head, cwd=workdir).split()
+            if len(parents) < 3:
+                raise ValueError("the checkout is not the host's merge of the change")
+            self.base = parents[1]
+            return
+        self.how = "read the change's commits in the pipeline's checkout"
+        refspec = f"+refs/heads/{target}:refs/remotes/origin/{target}"
+        self.base = ""
+        for step in ((["--depth=50"], ["--deepen=500"], ["--unshallow"]) if shallow else ([],)):
+            fetch(*step, "origin", refspec)
+            try:
+                self.base = git("merge-base", f"refs/remotes/origin/{target}", self.head, cwd=workdir).strip()
+                break
+            except subprocess.CalledProcessError:
+                continue
+        if not self.base:
+            raise ValueError(f"the change shares no history with {target}")
+
+
+class GitLabNotes:
+    def __init__(self, api: str, project: str, iid: int, token: str, call=http):
+        self.base = f"{api}/projects/{urllib.parse.quote(project, safe='')}/merge_requests/{iid}/notes"
+        self.h, self.call = {"PRIVATE-TOKEN": token}, call
+
+    def write(self, note: str | None) -> None:
+        ours, page = None, 1
+        while ours is None:
+            got = self.call("GET", f"{self.base}?per_page=100&page={page}", self.h) or []
+            ours = next((c for c in got if MARK in (c.get("body") or "")), None)
+            if len(got) < 100:
+                break
+            page += 1
+        if note:
+            body = {"body": f"{MARK}\n{note}"}
+            if ours:
+                self.call("PUT", f"{self.base}/{ours['id']}", self.h, body)
+            else:
+                self.call("POST", self.base, self.h, body)
+        elif ours:
+            self.call("DELETE", f"{self.base}/{ours['id']}", self.h)
+
+
+class BitbucketNotes:
+    def __init__(self, repo: str, pr: int, token: str, call=http,
+                 api: str = "https://api.bitbucket.org/2.0"):
+        self.base = f"{api}/repositories/{repo}/pullrequests/{pr}/comments"
+        self.h, self.call = {"Authorization": f"Bearer {token}"}, call
+
+    def write(self, note: str | None) -> None:
+        ours, url = None, f"{self.base}?pagelen=100"
+        while ours is None and url:
+            got = self.call("GET", url, self.h) or {}
+            ours = next((c for c in got.get("values") or []
+                         if MARK in ((c.get("content") or {}).get("raw") or "") and not c.get("deleted")), None)
+            url = got.get("next")
+        if note:
+            body = {"content": {"raw": f"{MARK}\n{note}"}}
+            if ours:
+                self.call("PUT", f"{self.base}/{ours['id']}", self.h, body)
+            else:
+                self.call("POST", self.base, self.h, body)
+        elif ours:
+            self.call("DELETE", f"{self.base}/{ours['id']}", self.h)
+
+
+class AzureNotes:
+    """A pull request's threads. The pipeline's build identity needs "Contribute to pull requests" on the
+    repository."""
+
+    V = "api-version=7.1"
+
+    def __init__(self, collection: str, project: str, repo_id: str, pr: int, token: str, call=http):
+        self.base = (f"{collection.rstrip('/')}/{urllib.parse.quote(project)}/_apis/git/repositories/{repo_id}"
+                     f"/pullRequests/{pr}/threads")
+        self.h, self.call = {"Authorization": f"Bearer {token}"}, call
+
+    def write(self, note: str | None) -> None:
+        got = self.call("GET", f"{self.base}?{self.V}", self.h) or {}
+        ours = next(((t, c) for t in got.get("value") or [] for c in t.get("comments") or []
+                     if MARK in (c.get("content") or "") and not c.get("isDeleted")), None)
+        if note:
+            content = f"{MARK}\n{note}"
+            if ours:
+                t, c = ours
+                self.call("PATCH", f"{self.base}/{t['id']}/comments/{c['id']}?{self.V}", self.h, {"content": content})
+            else:
+                self.call("POST", f"{self.base}?{self.V}", self.h, {
+                    "comments": [{"parentCommentId": 0, "content": content, "commentType": 1}], "status": "active"})
+        elif ours:
+            t, c = ours
+            self.call("DELETE", f"{self.base}/{t['id']}/comments/{c['id']}?{self.V}", self.h)
+
+
+class LogOnly:
+    """No token to write with: the note goes to the job log only."""
+
+    def __init__(self, why: str):
+        self.why = why
+
+    def write(self, note: str | None) -> None:
+        if note:
+            print(f"The note is in this job log only: {self.why}.")
+
+
+@dataclass
+class Pipeline:
+    """One host's names for a change, read from its pipeline's environment."""
+    host: str
+    repo: str
+    change: int                # 0: not a proposed change (a first look, if asked for)
+    root: str
+    public: bool
+    notes: object
+    link_base: str             # a file at a commit: link_base.format(sha=..., path=...)
+    target: str | None = None
+    merged_ref: str | None = None
+    auth_header: str | None = None
+    fork: bool = False
+    first_look: bool = False
+
+    def link(self, sha: str):
+        return lambda path: f"[`{path}`]({self.link_base.format(sha=sha, path=urllib.parse.quote(path))})"
+
+
+def _env(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def _asked_first_look() -> bool:
+    return _env("PRIVACY_AUTOMATED_FIRST_LOOK").lower() in ("1", "true", "yes")
+
+
+def gitlab_pipeline() -> Pipeline:
+    project = _env("CI_MERGE_REQUEST_PROJECT_PATH") or _env("CI_PROJECT_PATH")
+    iid = _env("CI_MERGE_REQUEST_IID")
+    token = _env("PRIVACY_AUTOMATED_GITLAB_TOKEN")
+    api = _env("CI_API_V4_URL") or f"{_env('CI_SERVER_URL') or 'https://gitlab.com'}/api/v4"
+    notes = (GitLabNotes(api, _env("CI_MERGE_REQUEST_PROJECT_ID") or project, int(iid), token) if token and iid
+             else LogOnly("the variable PRIVACY_AUTOMATED_GITLAB_TOKEN is not set"))
+    server = _env("CI_SERVER_URL") or "https://gitlab.com"
+    src, dst = _env("CI_MERGE_REQUEST_SOURCE_PROJECT_ID"), _env("CI_MERGE_REQUEST_PROJECT_ID")
+    return Pipeline("gitlab", repository_name(*project.split("/")), int(iid or 0), _env("CI_PROJECT_DIR") or ".",
+                    _env("CI_PROJECT_VISIBILITY") == "public", notes, f"{server}/{project}/-/blob/{{sha}}/{{path}}",
+                    target=_env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") or None,
+                    fork=bool(src and dst and src != dst), first_look=_asked_first_look())
+
+
+def bitbucket_pipeline() -> Pipeline:
+    repo = _env("BITBUCKET_REPO_FULL_NAME")
+    pr = _env("BITBUCKET_PR_ID")
+    token = _env("PRIVACY_AUTOMATED_BITBUCKET_TOKEN")
+    notes = (BitbucketNotes(repo, int(pr), token) if token and pr
+             else LogOnly("the variable PRIVACY_AUTOMATED_BITBUCKET_TOKEN is not set"))
+    return Pipeline("bitbucket", repository_name(*repo.split("/")), int(pr or 0),
+                    _env("BITBUCKET_CLONE_DIR") or ".", _env("BITBUCKET_REPO_IS_PRIVATE") == "false", notes,
+                    f"https://bitbucket.org/{repo}/src/{{sha}}/{{path}}",
+                    target=_env("BITBUCKET_PR_DESTINATION_BRANCH") or None, first_look=_asked_first_look())
+
+
+def azure_pipeline() -> Pipeline:
+    collection = _env("SYSTEM_COLLECTIONURI")   # https://dev.azure.com/{organisation}/
+    m = re.match(r"^https://(?:dev\.azure\.com/([^/]+)|([^./]+)\.visualstudio\.com)", collection)
+    org = (m.group(1) or m.group(2)) if m else ""
+    project, repo = _env("SYSTEM_TEAMPROJECT"), _env("BUILD_REPOSITORY_NAME")
+    pr = _env("SYSTEM_PULLREQUEST_PULLREQUESTID")
+    token = _env("SYSTEM_ACCESSTOKEN")
+    notes = (AzureNotes(collection, project, _env("BUILD_REPOSITORY_ID"), int(pr), token) if token and pr
+             else LogOnly("SYSTEM_ACCESSTOKEN is not given to this step (env: SYSTEM_ACCESSTOKEN: "
+                          "$(System.AccessToken))"))
+    return Pipeline("azure_devops", repository_name(org, project, repo), int(pr or 0),
+                    _env("BUILD_SOURCESDIRECTORY") or ".", False, notes,
+                    f"{collection.rstrip('/')}/{urllib.parse.quote(project)}/_git/{urllib.parse.quote(repo)}"
+                    "?path=/{path}&version=GC{sha}",
+                    merged_ref=f"+refs/pull/{pr}/merge:refs/remotes/pull/{pr}/merge" if pr else None,
+                    auth_header=f"AUTHORIZATION: bearer {token}" if token else None,
+                    fork=_env("SYSTEM_PULLREQUEST_ISFORK").lower() == "true", first_look=_asked_first_look())
+
+
+def run_pipeline(p: Pipeline, key: str, url: str) -> int:
+    words = HOST_WORDS[p.host]
+    if not p.change:
+        if p.first_look:
+            if not key:
+                summary("Privacy Automated Preflight: the first look needs the variable PRIVACY_AUTOMATED_KEY. "
+                        "Nothing was sent.")
+                return 1
+            sha = git("rev-parse", "HEAD", cwd=p.root).strip()
+            return run_first_look(p.repo, sha, key, "", url, "", {"repository": {"private": not p.public}},
+                                  root=p.root, host=p.host, link_to=p.link(sha))
+        summary("Privacy Automated Preflight runs on proposed changes (merge or pull requests), and as a first look "
+                "when started with PRIVACY_AUTOMATED_FIRST_LOOK=1. Nothing was checked.")
+        return 0
+
+    def fail(reason: str) -> int:
+        note = (f"**Privacy Automated could not check this change:** {reason}. Nothing is blocked. "
+                f"Run this check again to try again.\n\n_{CANNOT_SEE}_")
+        summary(note)
+        try:
+            p.notes.write(note)
+        except Exception as e:  # noqa: BLE001 - the job log still says why
+            print(f"Could not write the note on the change: {e}")
+        return 0
+
+    if p.fork:
+        summary(f"Privacy Automated Preflight: not checked. {words} gives a change from a fork no secrets, so nothing "
+                "was sent. Nothing is blocked.")
+        return 0
+    if not key:
+        return fail("the variable PRIVACY_AUTOMATED_KEY is not set for this pipeline")
+    if not p.target and not p.merged_ref:
+        return fail(f"{words} did not say which branch the change goes into")
+    try:
+        source = Checkout(p.root, target=p.target, merged_ref=p.merged_ref, auth_header=p.auth_header)
+        found = read_change(source.diff(), source.show, source.list_dir)
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
+        print(f"Reading the change failed: {e}")
+        return fail("the change could not be read")
+    print(f"How it read the change: {source.how}.")
+    rules = parse_codeowners(next((t for path in CODEOWNERS_PATHS if (t := source.show("head", path)) is not None),
+                                  None))
+    dropped = drop_values(found)
+    if dropped:
+        return fail("this change holds " + "; ".join(sorted(set(dropped))) + ", where a name should be. "
+                    "Nothing was sent")
+    body = request_body(found, repository=p.repo, change=p.change, commit=source.head, base=source.base,
+                        rules=rules, public=p.public)
+    body["host"] = p.host
+    print(f"What leaves {words} (the whole request, apart from the key):")
+    print(json.dumps(body, indent=2))
+    try:
+        answer = send(url, key, body)
+    except NoAnswer as e:
+        return fail(str(e))
+    note = fill_where(answer.get("note") or "", found, p.link(source.head))
+    try:
+        p.notes.write(note or None)
+    except Exception as e:  # noqa: BLE001
+        summary(f"Privacy Automated answered, but the note could not be written on the change: {e}")
+    summary(note or "Privacy Automated Preflight: checked, nothing found.")
+    if answer.get("hold"):
+        summary(answer.get("hold_line") or "This change is held until your privacy lead has looked.")
+        return 1
+    return 0
+
+
+def main() -> int:
+    """Run on whichever host this is."""
+    key = _env("PRIVACY_AUTOMATED_KEY")
+    url = _env("PRIVACY_AUTOMATED_URL") or DEFAULT_URL
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("GITHUB_EVENT_PATH"):
+        return main_github()
+    if os.environ.get("GITLAB_CI") == "true":
+        return run_pipeline(gitlab_pipeline(), key, url)
+    if os.environ.get("BITBUCKET_BUILD_NUMBER"):
+        return run_pipeline(bitbucket_pipeline(), key, url)
+    if (os.environ.get("TF_BUILD") or "").lower() == "true":
+        return run_pipeline(azure_pipeline(), key, url)
+    summary("Privacy Automated Preflight could not tell which code host this runs on (GitHub, GitLab, Bitbucket or "
+            "Azure DevOps). Nothing was sent.")
+    return 0
 
 if __name__ == "__main__":
     sys.exit(main())
