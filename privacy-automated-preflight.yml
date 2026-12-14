@@ -4,18 +4,15 @@ name: Privacy Automated Preflight
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:    # the first look: press Run workflow once, on the Actions tab
 permissions:
-  contents: read        # read the proposed change
+  contents: read        # read the proposed change through GitHub's interface
   pull-requests: write  # write one note on it
 jobs:
   preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: arvaken/privacy-automated-preflight@ee481b77905d4796de2be07961620d3edcd7c885  # 0.1.0
+      - uses: arvaken/privacy-automated-preflight@15e8a5fd03e5817b8c49241d8323a3e3d97a6439  # 0.2.0
         with:
           key: ${{ secrets.PRIVACY_AUTOMATED_KEY }}
