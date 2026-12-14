@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 MARK = "<!-- privacy-automated-preflight -->"
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
 WAIT_AT_MOST = 120  # seconds in all spent waiting when Privacy Automated says "slow down" (a note within 2 minutes)
@@ -1776,8 +1776,10 @@ def run_pipeline(p: Pipeline, key: str, url: str) -> int:
         return 0
 
     if p.fork:
-        summary(f"Privacy Automated Preflight: not checked. {words} gives a change from a fork no secrets, so nothing "
-                "was sent. Nothing is blocked.")
+        # Not "the host gives a fork no secrets": the live fork test on 14 Dec 2026 saw GitLab (a fork opened by a
+        # member runs in the parent project) and Azure Repos hand a fork's run this project's variables.
+        summary("Privacy Automated Preflight: not checked. This change comes from a fork, so nothing was sent. "
+                "Nothing is blocked.")
         return 0
     if not key:
         return fail("the variable PRIVACY_AUTOMATED_KEY is not set for this pipeline")
