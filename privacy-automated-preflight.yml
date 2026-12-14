@@ -13,6 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: arvaken/privacy-automated-preflight@15e8a5fd03e5817b8c49241d8323a3e3d97a6439  # 0.2.0
+      - uses: arvaken/privacy-automated-preflight@bbc41b513d9488c6adf27e76a6e0bdc30401a7e8  # 0.3.0
         with:
           key: ${{ secrets.PRIVACY_AUTOMATED_KEY }}
