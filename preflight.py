@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 MARK = "<!-- privacy-automated-preflight -->"
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
 WAIT_AT_MOST = 120  # seconds in all spent waiting when Privacy Automated says "slow down" (a note within 2 minutes)
@@ -1140,8 +1140,19 @@ class ChangeSource:
         return None
 
 
+class GitFailed(subprocess.CalledProcessError):
+    """A git command failed. Says what git said, so a job log shows why (a key in the command is never shown)."""
+
+    def __str__(self) -> str:
+        said = (self.stderr or "").strip().splitlines()
+        return f"git {self.cmd[-1] if self.cmd else ''} failed: {said[-1] if said else f'exit {self.returncode}'}"
+
+
 def git(*args: str, cwd: str | None = None) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True, cwd=cwd).stdout
+    r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
+    if r.returncode:
+        raise GitFailed(r.returncode, ["git", *(a for a in args if "extraheader" not in a)], r.stdout, r.stderr)
+    return r.stdout
 
 
 class TwoCommits(ChangeSource):
@@ -1556,9 +1567,12 @@ class Checkout(TwoCommits):
         shallow = git("rev-parse", "--is-shallow-repository", cwd=workdir).strip() == "true"
         if merged_ref:
             self.how = "read the host's merge of the change into its target"
-            if shallow:
-                fetch("--deepen=1", "origin", merged_ref)
             parents = git("rev-list", "--parents", "-n", "1", self.head, cwd=workdir).split()
+            if len(parents) < 3 and shallow:
+                # A checkout one commit deep has the merge without its parents: fetch one level more. The
+                # template checks out two deep (fetchDepth: 2), so this is only for pipelines set up otherwise.
+                fetch("--deepen=1", "origin", merged_ref)
+                parents = git("rev-list", "--parents", "-n", "1", self.head, cwd=workdir).split()
             if len(parents) < 3:
                 raise ValueError("the checkout is not the host's merge of the change")
             self.base = parents[1]
