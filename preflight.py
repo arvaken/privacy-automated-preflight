@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 MARK = "<!-- privacy-automated-preflight -->"
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
 WAIT_AT_MOST = 120  # seconds in all spent waiting when Privacy Automated says "slow down" (a note within 2 minutes)
@@ -70,6 +70,9 @@ class Found:
     # what the change adds to each piece of compute (Plan: Seventh build): names only, with the file kept here
     reach: list[dict] = field(default_factory=list)
     reach_unread: int = 0      # parts of the change's infrastructure files that could not be read
+    # managed policies the change writes (Eighth build): by NAME, with their text where it could be read. The name
+    # alone is sent; the text stays here, for the fresh drill the workflow may run in the customer's test account
+    stops: dict[str, dict] = field(default_factory=dict)
 
     def add(self, kind: str, name, path: str) -> None:
         getattr(self, kind).setdefault(name, set()).add(path)
@@ -77,6 +80,15 @@ class Found:
     def empty(self) -> bool:
         return not (self.keys or self.hosts or self.packages or self.fields or self.regions or self.reach
                     or self.reach_unread)
+
+
+def changed_files(diff: str) -> list[str]:
+    """Every file the change touches, from ``git diff``: those it adds to, takes lines from, or deletes."""
+    out: list[str] = []
+    for line in diff.splitlines():
+        if line.startswith(("--- a/", "+++ b/")) and line[6:] not in out:
+            out.append(line[6:])
+    return out
 
 
 def added_lines(diff: str) -> dict[str, list[str]]:
@@ -861,6 +873,198 @@ def reach_parts(paths: list[str], show, list_dir=None) -> tuple[list[dict], int]
     return out, len(unread_head - unread_base)
 
 
+# --- Managed policies a change writes (Eighth build): a stop the workspace drills, drilled with the change ----------
+
+TF_POLICY = re.compile(r'^\s*resource\s+"aws_iam_policy"\s+"([A-Za-z0-9_-]+)"\s*\{', re.M)
+HCL_TOKEN = re.compile(r'\s+|#[^\n]*|//[^\n]*|"(?:[^"\\]|\\.)*"|[\[\]{},=:]|[A-Za-z_][A-Za-z0-9_-]*|-?\d+(?:\.\d+)?')
+
+
+class _NotLiteral(Exception):
+    pass
+
+
+def _hcl_literal(src: str):
+    """An HCL value written out in full (the argument of jsonencode): objects, lists, strings, numbers, true, false,
+    null. Anything that refers to something else (a resource, a variable, an interpolation) is not read."""
+    toks, i = [], 0
+    while i < len(src):
+        m = HCL_TOKEN.match(src, i)
+        if not m:
+            raise _NotLiteral
+        t = m.group(0)
+        i = m.end()
+        if not t.strip() or t.startswith("#") or t.startswith("//"):
+            continue
+        toks.append(t)
+    pos = 0
+
+    def take():
+        nonlocal pos
+        if pos >= len(toks):
+            raise _NotLiteral
+        pos += 1
+        return toks[pos - 1]
+
+    def value():
+        t = take()
+        if t == "{":
+            out = {}
+            while True:
+                k = take()
+                if k == "}":
+                    return out
+                if k == ",":
+                    continue
+                if k.startswith('"'):
+                    k = json.loads(k)
+                elif not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", k):
+                    raise _NotLiteral
+                if take() not in ("=", ":"):
+                    raise _NotLiteral
+                out[k] = value()
+        if t == "[":
+            out = []
+            while True:
+                if pos < len(toks) and toks[pos] == "]":
+                    take()
+                    return out
+                out.append(value())
+                sep = take()
+                if sep == "]":
+                    return out
+                if sep != ",":
+                    raise _NotLiteral
+        if t.startswith('"'):
+            v = json.loads(t)
+            if "${" in v or "%{" in v:
+                raise _NotLiteral
+            return v
+        if t in ("true", "false", "null"):
+            return {"true": True, "false": False, "null": None}[t]
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", t):
+            return json.loads(t)
+        raise _NotLiteral
+
+    v = value()
+    if pos != len(toks):
+        raise _NotLiteral
+    return v
+
+
+def _call_arg(text: str, start: int) -> str | None:
+    """The text between the parenthesis at ``start`` and its match, strings stepped over."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:i]
+        i += 1
+    return None
+
+
+def _policy_text(doc) -> str | None:
+    if not isinstance(doc, dict) or "Statement" not in doc:
+        return None
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"))
+
+
+def _tf_policy(body: str) -> str | None:
+    """A Terraform aws_iam_policy's text, where the change writes it out in full: a heredoc of JSON, or jsonencode of a
+    literal. A policy document data source, a file or a template is not read."""
+    m = re.search(r"^\s*policy\s*=\s*", body, re.M)
+    if not m:
+        return None
+    rest = body[m.end():]
+    h = re.match(r"<<-?\s*([A-Z_]+)\n", rest)
+    if h:
+        end = re.search(rf"^\s*{h.group(1)}\s*$", rest[h.end():], re.M)
+        raw = rest[h.end():h.end() + end.start()] if end else ""
+        if "${" in raw or "%{" in raw:
+            return None
+        try:
+            return _policy_text(json.loads(raw))
+        except ValueError:
+            return None
+    j = re.match(r"jsonencode\s*\(", rest)
+    if j:
+        arg = _call_arg(rest, j.end() - 1)
+        try:
+            return _policy_text(_hcl_literal(arg or ""))
+        except (_NotLiteral, ValueError):
+            return None
+    return None
+
+
+def _policies(path: str, text: str | None) -> dict[str, tuple[str | None, str]]:
+    """Each managed policy a file writes, by its literal name: (its text where it could be read, its raw body)."""
+    out: dict[str, tuple[str | None, str]] = {}
+    if not text:
+        return out
+    if TF_FILE.search(path):
+        for _m, body in _blocks(text, TF_POLICY):
+            name = _tf_string(body, "name")
+            if name:
+                out[name] = (_tf_policy(body), body)
+        return out
+    if not is_cfn(text):
+        return out
+    s = text.lstrip()
+    if s.startswith("{"):
+        try:
+            res = (json.loads(text).get("Resources") or {})
+        except (ValueError, AttributeError):
+            return out
+        for v in res.values():
+            if not isinstance(v, dict) or v.get("Type") != "AWS::IAM::ManagedPolicy":
+                continue
+            props = v.get("Properties") or {}
+            name = props.get("ManagedPolicyName")
+            if isinstance(name, str):
+                doc = props.get("PolicyDocument")
+                literal = "Fn::" not in json.dumps(doc) and '"Ref"' not in json.dumps(doc)
+                out[name] = (_policy_text(doc) if literal else None, json.dumps(v, sort_keys=True))
+        return out
+    for _k, (typ, body) in (_cfn_doc(text) or {}).items():   # YAML: the name is read; the text is not
+        if typ == "AWS::IAM::ManagedPolicy":
+            m = re.search(r"^\s*ManagedPolicyName:\s*['\"]?([A-Za-z0-9+=,.@_-]{1,128})['\"]?\s*$", body, re.M)
+            if m:
+                out[m.group(1)] = (None, body)
+    return out
+
+
+def read_stops(paths: list[str], show) -> dict[str, dict]:
+    """The managed policies the change writes, changes or removes: {name: {"text": text or None, "files": {path}}}, and
+    "removed": True for a policy the base defines and the head defines nowhere in these files (removed or renamed)."""
+    out: dict[str, dict] = {}
+    gone: dict[str, set] = {}
+    kept: set = set()
+    for p in paths:
+        before, after = _policies(p, show("base", p)), _policies(p, show("head", p))
+        kept |= set(after)
+        for name in set(before) - set(after):
+            gone.setdefault(name, set()).add(p)
+        for name, (txt, raw) in after.items():
+            old = before.get(name)
+            if old is not None and (old[0] == txt if txt is not None else old[1] == raw):
+                continue
+            got = out.setdefault(name, {"text": txt, "files": set()})
+            got["files"].add(p)
+            if txt is None:
+                got["text"] = None
+    for name, files in gone.items():
+        if name not in kept:
+            out[name] = {"text": None, "files": files, "removed": True}
+    return out
+
+
 def read_change(diff: str, show_file=lambda rev, path: None, list_dir=None) -> Found:
     """Everything the change adds, as names. ``show_file(rev, path)`` reads a manifest at the base ("base") or head
     ("head") of the change, here on the runner."""
@@ -875,6 +1079,10 @@ def read_change(diff: str, show_file=lambda rev, path: None, list_dir=None) -> F
     infra = [p for p in added_lines(diff) if TF_FILE.search(p) or re.search(r"\.(ya?ml|json|template)$", p, re.I)]
     if infra:
         found.reach, found.reach_unread = reach_parts(infra, show_file, list_dir)
+    # a policy is also removed by a change that only takes lines away, or deletes its file
+    touched = [p for p in changed_files(diff) if TF_FILE.search(p) or re.search(r"\.(ya?ml|json|template)$", p, re.I)]
+    if touched:
+        found.stops = read_stops(touched, show_file)
     return found
 
 
@@ -951,6 +1159,10 @@ def request_body(found: Found, *, repository: str, change: int, commit: str, bas
         body["left_out"] = left_out
     if found.reach_unread:
         body["reach_unread"] = found.reach_unread
+    if found.stops:   # the NAME of each managed policy the change writes; its text never leaves
+        names["stops"] = [{"cloud": "aws", "name": n, "read": s["text"] is not None,
+                           **({"removed": True} if s.get("removed") else {})}
+                          for n, s in sorted(found.stops.items())][:50]
     return body
 
 
@@ -1210,7 +1422,8 @@ class GitHubChange(ChangeSource):
                             self.token) or []
             for f in got:
                 files += 1
-                if f.get("status") == "removed":
+                if f.get("status") == "removed":   # no lines added; named, so a stop it held is seen removed
+                    out.append(f"diff --git a/{f['filename']} b/{f['filename']}\n--- a/{f['filename']}\n+++ /dev/null")
                     continue
                 patch = f.get("patch")
                 if patch is None:
@@ -1443,6 +1656,75 @@ FROM_WORDS = {"keys": "Key names", "hosts": "Web addresses", "packages": "Packag
 # --- The run --------------------------------------------------------------------------------------------------------
 
 
+# --- The fresh drill of a change that alters a stop (Eighth build) ---------------------------------------------------
+#
+# Where the workflow sets drill (and has signed in to the customer's TEST account), Privacy Automated's answer may carry
+# a drill for a stop the change alters: a one-time ticket, a run name, the test account and region, and the published
+# kit script with its SHA-256. The kit's quick drill runs here on the policy's text as the change writes it (the text
+# never leaves this runner), and the kit sends its signed result back with the ticket. The note is then asked for again.
+
+KIT_SCRIPTS = "https://downloads.privacyautomated.ai/drill/"
+DRILL_TICKET = re.compile(r"[A-Za-z0-9_-]{43}")
+DRILL_RUN = re.compile(r"r[0-9a-f]{8}")
+DRILL_REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-\d")
+
+
+def drill_wanted() -> bool:
+    return os.environ.get("PRIVACY_AUTOMATED_DRILL", "").strip().lower() in ("true", "yes", "1")
+
+
+def run_drill(d: dict, text: str, workdir: str, *, fetch=None, run=subprocess.run) -> bool:
+    """One fresh drill, every part of the answer checked for its shape first. Returns whether the kit ran to its end."""
+    import hashlib
+    import tempfile
+
+    url, sha = str(d.get("script_url", "")), str(d.get("script_sha256", ""))
+    ok = (url.startswith(KIT_SCRIPTS) and re.fullmatch(r"[0-9a-f]{64}", sha) and DRILL_TICKET.fullmatch(
+        str(d.get("ticket", ""))) and DRILL_RUN.fullmatch(str(d.get("run", ""))) and DRILL_REGION.fullmatch(
+        str(d.get("region", ""))))
+    if not ok:
+        print("Privacy Automated's drill answer is not one this check runs. No drill ran.")
+        return False
+    try:
+        # downloads refuses Python's own user agent, so the check names itself
+        req = urllib.request.Request(url, headers={"User-Agent": f"privacy-automated-preflight/{VERSION}"})
+        with (fetch or urllib.request.urlopen)(req, timeout=60) as res:
+            script = res.read()
+    except (urllib.error.URLError, OSError) as e:
+        print(f"The drill kit could not be fetched ({e}). No drill ran.")
+        return False
+    if hashlib.sha256(script).hexdigest() != sha:
+        print("The drill kit does not match its published fingerprint. No drill ran.")
+        return False
+    os.makedirs(workdir, exist_ok=True)
+    where = tempfile.mkdtemp(dir=workdir)
+    kit, stop = os.path.join(where, "pa-drill.sh"), os.path.join(where, "stop.json")
+    with open(kit, "wb") as f:
+        f.write(script)
+    with open(stop, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"Drilling the stop {d['stop']} as this change writes it, on the kit's test agent in your test account "
+          f"({d.get('account')}, {d['region']}). The kit's own output follows.")
+    # the kit asks for the run's name to be typed before it fires anything; no one is here, so the check types it
+    done = run(["bash", kit, "aws", "run", "--quick", "--run", d["run"], "--region", d["region"],
+                "--stop-document", stop, "--deliver", d["ticket"]], input=d["run"] + "\n", text=True, check=False)
+    return done.returncode == 0
+
+
+def with_drills(url: str, key: str, body: dict, found: Found, answer: dict, workdir: str, **kw) -> dict:
+    """Run the drills the answer asks for, then ask for the note again; the answer as it then stands."""
+    drills = answer.get("drills") or []
+    if not drills:
+        return answer
+    for d in drills:
+        s = found.stops.get(str(d.get("stop")))
+        if s and s["text"]:
+            run_drill(d, s["text"], workdir, **kw)
+    body["drill"] = "ran"
+    print("Asking Privacy Automated for the note again, with the drill's result (the same request, drill: ran).")
+    return send(url, key, body)
+
+
 def main_github() -> int:
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
     repo = os.environ["GITHUB_REPOSITORY"]
@@ -1502,10 +1784,12 @@ def main_github() -> int:
     body = request_body(found, repository=repo, change=number, commit=head, base=merge_base, rules=rules,
                         topics=[str(t) for t in repo_info.get("topics") or []],
                         public=not bool(repo_info.get("private", True)))
+    if found.stops:
+        body["drill"] = "ready" if drill_wanted() else "none"
     print("What leaves GitHub (the whole request, apart from the key):")
     print(json.dumps(body, indent=2))
     try:
-        answer = send(url, key, body)
+        answer = with_drills(url, key, body, found, send(url, key, body), workdir)
     except NoAnswer as e:
         return fail(str(e))
     note = answer.get("note") or ""
@@ -1801,10 +2085,13 @@ def run_pipeline(p: Pipeline, key: str, url: str) -> int:
     body = request_body(found, repository=p.repo, change=p.change, commit=source.head, base=source.base,
                         rules=rules, public=p.public)
     body["host"] = p.host
+    if found.stops:
+        body["drill"] = "ready" if drill_wanted() else "none"
     print(f"What leaves {words} (the whole request, apart from the key):")
     print(json.dumps(body, indent=2))
     try:
-        answer = send(url, key, body)
+        answer = with_drills(url, key, body, found, send(url, key, body),
+                             os.path.join(os.environ.get("TMPDIR", "/tmp"), "privacy-automated-drill"))
     except NoAnswer as e:
         return fail(str(e))
     note = fill_where(answer.get("note") or "", found, p.link(source.head))
