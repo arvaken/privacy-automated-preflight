@@ -8,11 +8,20 @@ on:
 permissions:
   contents: read        # read the proposed change through GitHub's interface
   pull-requests: write  # write one note on it
+  # id-token: write     # only with the drill below: lets this job sign in to your test account without a stored key
 jobs:
   preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 15   # 30 with the drill below
     steps:
+      # Optional: drill your stop with a change that alters it, on the drill kit's own test agent in your TEST
+      # account. Remove the # from the lines below, and from id-token above, with the role your test account gives
+      # GitHub. The policy's text stays here; only the kit's signed result is sent to Privacy Automated.
+      # - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
+      #   with:
+      #     role-to-assume: arn:aws:iam::TEST-ACCOUNT:role/privacy-automated-drill-github
+      #     aws-region: us-east-1
       - uses: arvaken/privacy-automated-preflight@9e4ee13a35c913d65d41c82eddff632830508077  # 0.4.0
         with:
           key: ${{ secrets.PRIVACY_AUTOMATED_KEY }}
+          # drill: "true"
