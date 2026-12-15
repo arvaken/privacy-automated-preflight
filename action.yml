@@ -11,6 +11,12 @@ inputs:
     description: Where to send the names. Leave empty for Privacy Automated itself.
     required: false
     default: ""
+  drill:
+    description: >-
+      "true" to drill, with the change, a stop the change alters, on the kit's test agent in your TEST account. Sign
+      in to that account in an earlier step. The policy's text stays here; only the kit's signed result is sent.
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
@@ -18,5 +24,6 @@ runs:
       env:
         PRIVACY_AUTOMATED_KEY: ${{ inputs.key }}
         PRIVACY_AUTOMATED_URL: ${{ inputs.url }}
+        PRIVACY_AUTOMATED_DRILL: ${{ inputs.drill }}
         GITHUB_TOKEN: ${{ github.token }}
       run: python3 "${{ github.action_path }}/preflight.py"

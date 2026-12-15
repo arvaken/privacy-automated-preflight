@@ -29,6 +29,23 @@ in a first look, which you run yourself. Changes proposed
 from a fork outside your organisation are not checked: GitHub does not give them your secrets. The check's summary
 says so.
 
+## Drill your stop with a change that alters it (optional)
+
+When a change writes the managed policy one of your AI agents names as its stop, Preflight can drill the stop as the
+change writes it, before the change goes in. The drill runs the drill kit's quick drill (5 minutes watched) on the
+kit's own test agent in your TEST account, never on your agents. The policy's text stays in GitHub: Preflight sends
+only its name, and the kit sends its signed result. The note then shows each path before the change and with it.
+
+1. Set up the daily drill in Privacy Automated (Cut-off drill), naming the GitHub repositories whose checks may drill
+   a change. Its stack gives their checks a role in the test account, for proposed changes only, holding the drill
+   kit's policy and nothing else.
+2. In the workflow file, remove the `#` from `id-token: write`, from the step that signs in to your test account (with
+   that role), and from `drill: "true"`, and allow the job 30 minutes.
+
+Preflight reads a policy written out in full: a heredoc of JSON or `jsonencode` of a literal in Terraform, or a
+CloudFormation template in JSON. A policy built from a document data source, a variable, or a YAML template is named
+in the note as not read, and no drill runs. A change from a fork gets no drill.
+
 ## GitLab, Bitbucket and Azure DevOps
 
 The same script runs as one step of your pipeline. It reads the change from the pipeline's own checkout, sends the
