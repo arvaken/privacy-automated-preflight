@@ -19,13 +19,15 @@ in its job log.
 3. Add [`privacy-automated-preflight.yml`](privacy-automated-preflight.yml) to each repository as
    `.github/workflows/privacy-automated-preflight.yml`.
 4. Tie your repositories to activities in your register with a few rules.
-5. Optional: take a first look at what is already in your code. In GitHub, open the repository's Actions tab, pick
-   Privacy Automated Preflight, and press Run workflow. It reads the names in the whole repository once, the same way
-   it reads a change, and sends only those names.
+5. The day the file reaches your default branch, Preflight takes a first look at what is already in your code, once,
+   on its own. It reads the names in the whole repository, the same way it reads a change, and sends only those
+   names. To take it again, open the repository's Actions tab, pick Privacy Automated Preflight, and press Run
+   workflow. To turn the automatic first look off, set `skip-first-look: "true"` in the file (it is off by default);
+   the job log then says "First look skipped: you turned it off in this file."
 
 This reads the names in a planned change. It does not read your data. It can miss a vendor or a field whose name gives
-nothing away. It sees changes proposed after you install it. What is already in your code it sees only
-in a first look, which you run yourself. Changes proposed
+nothing away. It sees changes proposed after you install it. Each note's last line says whether it has also taken a
+first look at what was already in your code, and on which day. Changes proposed
 from a fork outside your organisation are not checked: GitHub does not give them your secrets. The check's summary
 says so.
 
