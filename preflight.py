@@ -21,8 +21,10 @@ How it reads (0.2.0, founder PF-3 Q7): it asks the code host's own interface for
 downloaded. Each host supplies its own reader (``ChangeSource``). Where a host's interface cannot give the whole change (GitHub stops at 3,000 files and
 leaves out a very large file's lines), every host falls back to fetching just the two commits it needs.
 
-The first look (founder, PF-3 Q8): run by hand (``workflow_dispatch``), it reads the names in the whole repository as
-it stands, from one fetched commit, skipping lock files and copied-in code, and sends them in pieces.
+The first look (founder, PF-3 Q8): it reads the names in the whole repository as it stands, from one fetched commit,
+skipping lock files and copied-in code, and sends them in pieces. Run by hand (``workflow_dispatch``), or since 0.5.0
+on its own on the day it is installed (robot upgrade 5, founder 15 Dec 2026): when the workflow file lands on the
+default branch, it asks Privacy Automated whether this repository has had a first look, and takes one if not.
 
 On GitLab, Bitbucket and Azure DevOps (0.3.0, seventh build) it runs as a step of the pipeline, reads the change
 from the pipeline's own checkout, and writes its note on the merge or pull request with a token the customer gives it
@@ -48,7 +50,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 MARK = "<!-- privacy-automated-preflight -->"
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
 WAIT_AT_MOST = 120  # seconds in all spent waiting when Privacy Automated says "slow down" (a note within 2 minutes)
@@ -1579,6 +1581,48 @@ def skipped_words(skipped: dict[str, int]) -> str:
     return f"skipped {sum(skipped.values())} ({', '.join(parts)})"
 
 
+def first_look_url(url: str) -> str:
+    """Where to ask whether a repository has had its first look: beside the changes address."""
+    return url.rsplit("/", 1)[0] + "/first-look"
+
+
+def first_look_wanted(url: str, key: str, repo: str, host: str) -> dict:
+    """Ask Privacy Automated whether this repository has had a first look: {"wanted": bool, "read_on": date or None}.
+    Only the repository's name and its host are sent."""
+    body = {"v": 1, "repository": repo, "host": host}
+    print("What leaves " + HOST_WORDS[host] + " to ask whether this repository has had its first look:")
+    print(json.dumps(body, indent=2))
+    return send(first_look_url(url), key, body)
+
+
+def run_on_install(repo: str, sha: str, key: str, url: str, host: str, start) -> int:
+    """The workflow landed on the default branch: take the first look once, on the day it is installed. ``start`` runs
+    the first look. A repository already read is left alone; a run that cannot ask says so and fails nothing. A file
+    whose setting PRIVACY_AUTOMATED_SKIP_FIRST_LOOK is "true" sends nothing (founder, 18 Dec 2026 18:09Z point 4)."""
+    if _env("PRIVACY_AUTOMATED_SKIP_FIRST_LOOK").lower() in ("1", "true", "yes"):
+        summary("First look skipped: you turned it off in this file.")
+        return 0
+    if not key:
+        summary(f"Privacy Automated Preflight: no first look, as the {KEY_WORDS[host]} PRIVACY_AUTOMATED_KEY is not "
+                "set. Nothing was sent.")
+        return 0
+    try:
+        answer = first_look_wanted(url, key, repo, host)
+    except NoAnswer as e:
+        summary(f"Privacy Automated Preflight: no first look, as Privacy Automated did not answer ({e}). It will ask "
+                "again the next time this file changes, or you can start the first look by hand.")
+        return 0
+    if not answer.get("wanted"):
+        when = answer.get("read_on")
+        summary(f"Privacy Automated Preflight: {repo} already had its first look"
+                + (f" on {when}" if when else "") + ". Nothing was sent.")
+        return 0
+    return start()
+
+
+KEY_WORDS = {"github": "secret", "gitlab": "variable", "bitbucket": "variable", "azure_devops": "variable"}
+
+
 def run_first_look(repo: str, sha: str, key: str, token: str, url: str, server: str, event: dict, *,
                    root: str | None = None, host: str = "github", link_to=None) -> int:
     """The first look. On GitHub it fetches the one commit; elsewhere ``root`` is the pipeline's own checkout."""
@@ -1740,6 +1784,15 @@ def main_github() -> int:
                         "Nothing was sent.")
                 return 1
             return run_first_look(repo, os.environ["GITHUB_SHA"], key, token, url, server, event)
+        if os.environ.get("GITHUB_EVENT_NAME") == "push":
+            branch = (event.get("repository") or {}).get("default_branch")
+            if not branch or os.environ.get("GITHUB_REF") != f"refs/heads/{branch}":
+                summary("Privacy Automated Preflight takes its first look only on the default branch. Nothing was "
+                        "sent.")
+                return 0
+            sha = os.environ["GITHUB_SHA"]
+            return run_on_install(repo, sha, key, url, "github",
+                                  lambda: run_first_look(repo, sha, key, token, url, server, event))
         summary("Privacy Automated Preflight runs on proposed changes (pull requests), and as a first look when "
                 "started by hand. Nothing was checked.")
         return 0
@@ -1975,6 +2028,7 @@ class Pipeline:
     auth_header: str | None = None
     fork: bool = False
     first_look: bool = False
+    installed: bool = False    # a run on the default branch: take the first look if this repository has had none
 
     def link(self, sha: str):
         return lambda path: f"[`{path}`]({self.link_base.format(sha=sha, path=urllib.parse.quote(path))})"
@@ -2000,7 +2054,9 @@ def gitlab_pipeline() -> Pipeline:
     return Pipeline("gitlab", repository_name(*project.split("/")), int(iid or 0), _env("CI_PROJECT_DIR") or ".",
                     _env("CI_PROJECT_VISIBILITY") == "public", notes, f"{server}/{project}/-/blob/{{sha}}/{{path}}",
                     target=_env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") or None,
-                    fork=bool(src and dst and src != dst), first_look=_asked_first_look())
+                    fork=bool(src and dst and src != dst), first_look=_asked_first_look(),
+                    installed=(_env("CI_PIPELINE_SOURCE") == "push" and bool(_env("CI_COMMIT_BRANCH"))
+                               and _env("CI_COMMIT_BRANCH") == _env("CI_DEFAULT_BRANCH")))
 
 
 def bitbucket_pipeline() -> Pipeline:
@@ -2012,7 +2068,9 @@ def bitbucket_pipeline() -> Pipeline:
     return Pipeline("bitbucket", repository_name(*repo.split("/")), int(pr or 0),
                     _env("BITBUCKET_CLONE_DIR") or ".", _env("BITBUCKET_REPO_IS_PRIVATE") == "false", notes,
                     f"https://bitbucket.org/{repo}/src/{{sha}}/{{path}}",
-                    target=_env("BITBUCKET_PR_DESTINATION_BRANCH") or None, first_look=_asked_first_look())
+                    target=_env("BITBUCKET_PR_DESTINATION_BRANCH") or None, first_look=_asked_first_look(),
+                    # Bitbucket names no default branch: the template runs this on main and master only
+                    installed=not pr and bool(_env("BITBUCKET_BRANCH")))
 
 
 def azure_pipeline() -> Pipeline:
@@ -2031,20 +2089,25 @@ def azure_pipeline() -> Pipeline:
                     "?path=/{path}&version=GC{sha}",
                     merged_ref=f"+refs/pull/{pr}/merge:refs/remotes/pull/{pr}/merge" if pr else None,
                     auth_header=f"AUTHORIZATION: bearer {token}" if token else None,
-                    fork=_env("SYSTEM_PULLREQUEST_ISFORK").lower() == "true", first_look=_asked_first_look())
+                    fork=_env("SYSTEM_PULLREQUEST_ISFORK").lower() == "true", first_look=_asked_first_look(),
+                    # Azure names no default branch: the template's trigger runs this on main and master only
+                    installed=not pr and _env("BUILD_REASON") in ("IndividualCI", "BatchedCI"))
 
 
 def run_pipeline(p: Pipeline, key: str, url: str) -> int:
     words = HOST_WORDS[p.host]
     if not p.change:
-        if p.first_look:
-            if not key:
+        if p.first_look or p.installed:
+            if not key and p.first_look:
                 summary("Privacy Automated Preflight: the first look needs the variable PRIVACY_AUTOMATED_KEY. "
                         "Nothing was sent.")
                 return 1
             sha = git("rev-parse", "HEAD", cwd=p.root).strip()
-            return run_first_look(p.repo, sha, key, "", url, "", {"repository": {"private": not p.public}},
-                                  root=p.root, host=p.host, link_to=p.link(sha))
+
+            def start() -> int:
+                return run_first_look(p.repo, sha, key, "", url, "", {"repository": {"private": not p.public}},
+                                      root=p.root, host=p.host, link_to=p.link(sha))
+            return start() if p.first_look else run_on_install(p.repo, sha, key, url, p.host, start)
         summary("Privacy Automated Preflight runs on proposed changes (merge or pull requests), and as a first look "
                 "when started with PRIVACY_AUTOMATED_FIRST_LOOK=1. Nothing was checked.")
         return 0

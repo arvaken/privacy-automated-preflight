@@ -11,6 +11,12 @@ inputs:
     description: Where to send the names. Leave empty for Privacy Automated itself.
     required: false
     default: ""
+  skip-first-look:
+    description: >-
+      "true" skips the first look Preflight takes on its own the day this file reaches your default branch. A first
+      look started by hand (Run workflow) still runs.
+    required: false
+    default: "false"
   drill:
     description: >-
       "true" to drill, with the change, a stop the change alters, on the kit's test agent in your TEST account. Sign
@@ -25,5 +31,6 @@ runs:
         PRIVACY_AUTOMATED_KEY: ${{ inputs.key }}
         PRIVACY_AUTOMATED_URL: ${{ inputs.url }}
         PRIVACY_AUTOMATED_DRILL: ${{ inputs.drill }}
+        PRIVACY_AUTOMATED_SKIP_FIRST_LOOK: ${{ inputs.skip-first-look }}
         GITHUB_TOKEN: ${{ github.token }}
       run: python3 "${{ github.action_path }}/preflight.py"
