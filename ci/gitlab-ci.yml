@@ -19,6 +19,6 @@ privacy-automated-preflight:
     PRIVACY_AUTOMATED_SKIP_FIRST_LOOK: "false"
   timeout: 15 minutes
   script:
-    - curl -fsSL -o /tmp/preflight.py https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.6.0/preflight.py
-    - echo "6c281493922ec8ac4f27ff41228901c6a29d61a7101c0b8b7c38024422cfa8c8  /tmp/preflight.py" | sha256sum -c -
+    - curl -fsSL -o /tmp/preflight.py https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.7.0/preflight.py
+    - echo "3a9fe53e9515ce1576f062a79f9762c60c766be9c0e7a0498236bbf19fac96e3  /tmp/preflight.py" | sha256sum -c -
     - python3 /tmp/preflight.py
