@@ -23,7 +23,7 @@ jobs:
       #   with:
       #     role-to-assume: arn:aws:iam::TEST-ACCOUNT:role/privacy-automated-drill-github
       #     aws-region: us-east-1
-      - uses: arvaken/privacy-automated-preflight@9e4ee13a35c913d65d41c82eddff632830508077  # 0.4.0
+      - uses: arvaken/privacy-automated-preflight@a5f1e7ed68b86e1f50e6d5408eddc1094c67ff9c  # 0.6.0
         with:
           key: ${{ secrets.PRIVACY_AUTOMATED_KEY }}
           # "true" skips the first look this takes on its own the day this file reaches your

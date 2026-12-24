@@ -1,12 +1,18 @@
-# Privacy Automated Preflight for Azure DevOps (Azure Repos): add this file as a pipeline, then add it as a build
+# Privacy Automated Preflight for Azure DevOps (Azure Repos): save this file at the top of your repository as
+# privacy-automated-preflight.yml and add it as a pipeline, then add it as a build
 # validation policy on your main branch (Project settings > Repositories > Policies), so it runs on every pull request.
 # It reads the names a pull request adds and sends only those names to Privacy Automated.
 # Pipeline variables (Edit > Variables, "Keep this value secret"):
 #   PRIVACY_AUTOMATED_KEY   your Preflight key
 # To write one comment on the pull request, give the project's Build Service "Contribute to pull requests" on the
 # repository. Without it the note is in the job log only.
-# First look: Run pipeline, with the variable PRIVACY_AUTOMATED_FIRST_LOOK = 1.
-trigger: none
+# First look: on its own, the day this file reaches main or master. Or by hand: Run pipeline, with the variable
+# PRIVACY_AUTOMATED_FIRST_LOOK = 1.
+trigger:
+  branches:
+    include: [main, master]
+  paths:
+    include: [privacy-automated-preflight.yml]
 pool:
   vmImage: ubuntu-latest
 steps:
@@ -14,11 +20,13 @@ steps:
     fetchDepth: 2
   - script: |
       set -e
-      curl -fsSL -o "$(Agent.TempDirectory)/preflight.py" https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.3.2/preflight.py
-      echo "a0177c88019d59f46eee678988284d8afb553aea2d29604873bef8876e583ee3  $(Agent.TempDirectory)/preflight.py" | sha256sum -c -
+      curl -fsSL -o "$(Agent.TempDirectory)/preflight.py" https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.6.0/preflight.py
+      echo "6c281493922ec8ac4f27ff41228901c6a29d61a7101c0b8b7c38024422cfa8c8  $(Agent.TempDirectory)/preflight.py" | sha256sum -c -
       python3 "$(Agent.TempDirectory)/preflight.py"
     displayName: Privacy Automated Preflight
     timeoutInMinutes: 15
     env:
       PRIVACY_AUTOMATED_KEY: $(PRIVACY_AUTOMATED_KEY)
+      # "true" skips the first look this takes on its own the day the file reaches main or master. Off by default.
+      PRIVACY_AUTOMATED_SKIP_FIRST_LOOK: "false"
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)
