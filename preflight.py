@@ -4,7 +4,8 @@
 Runs inside the customer's own GitHub on a proposed change (pull request). It reads only the lines the change adds,
 picks out NAMES, and sends only those names to Privacy Automated:
 
-    keys        names of keys and settings (OPENAI_API_KEY), never their values
+    keys        names of keys and settings (OPENAI_API_KEY), never their values: read from the environment, or written in
+                a configuration file, and since 0.7.0 in a Python settings file
     hosts       web addresses, the host only (api.openai.com), never the path or query
     packages    software packages the change adds (npm `openai`, PyPI `anthropic`)
     fields      names of new database fields (diagnosis, date_of_birth), and since 0.6.0 of fields declared in
@@ -51,7 +52,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 MARK = "<!-- privacy-automated-preflight -->"
 HELD = "This change is held until your privacy lead presses Looked in Privacy Automated. Then run this check again."
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
@@ -117,6 +118,11 @@ CONFIG_FILE = re.compile(r"\.(ya?ml|toml|ini|cfg|conf|properties|tfvars)$|(^|/)(
                          re.I)
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=")
 CONFIG_KEY = re.compile(r"^\s*-?\s*[\"']?([A-Za-z_][A-Za-z0-9_.-]*)[\"']?\s*[:=]")
+# A key written straight into a Python settings file (0.7.0), such as MIXPANEL_TOKEN = "...": read as the same line in a
+# .env file is, so its name is sent and never what it is set to. In other Python files a constant is only a constant.
+PY_SETTINGS = re.compile(r"(^|/)(settings|config|configs|conf|secrets|credentials)/[^/]+\.py$|"
+                         r"(^|/)([\w-]*_)?(settings|config|conf|secrets|credentials)(_[\w-]*)?\.py$", re.I)
+PY_SETTING = re.compile(r"^\s*([A-Z][A-Z0-9_]*)\s*(?::[^=]+)?=(?!=)")
 CODE_ENV = [
     re.compile(r"os\.environ(?:\.get)?\s*[\[(]\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']"),
     re.compile(r"os\.getenv\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']"),
@@ -285,7 +291,8 @@ def _pypi(name: str) -> str:
 
 def read_keys(path: str, lines: list[str], found: Found) -> None:
     is_env = bool(ENV_FILE.search(path))
-    is_config = bool(CONFIG_FILE.search(path))
+    py = bool(PY_SETTINGS.search(path)) and not TEST_FILE.search(path)
+    is_config = py or bool(CONFIG_FILE.search(path))
     for line in lines:
         if is_env:
             m = ENV_LINE.match(line)
@@ -296,7 +303,7 @@ def read_keys(path: str, lines: list[str], found: Found) -> None:
             for m in pat.finditer(line):
                 found.add("keys", m.group(1), path)
         if is_config:
-            m = CONFIG_KEY.match(line)
+            m = (PY_SETTING if py else CONFIG_KEY).match(line)
             if m:
                 k = m.group(1)
                 if (re.fullmatch(r"[A-Z][A-Z0-9]*([_.-][A-Z0-9]+)+", k) or KEYISH.search(k)) and len(k) > 2:
