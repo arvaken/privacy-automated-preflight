@@ -15,6 +15,10 @@ also fields declared in application code (Python, JavaScript, TypeScript, Java, 
 Scala, Dart, GraphQL and Protocol Buffers), but only those whose name points to personal data, such as `date_of_birth`
 or `diagnosis`. Any other name in your code stays in GitHub. It skips test files there.
 
+**Which key names it reads:** every one your code reads from the environment, and every one written in a `.env`, YAML,
+TOML or other configuration file. Since version 0.7.0 also one written straight into a Python settings file, such as
+`MIXPANEL_TOKEN = "..."` in `settings.py`: its name only, never what it is set to. It skips test files there.
+
 **What it needs:** permission to read the proposed change and to write one note on it. Nothing else.
 
 ## Set it up
