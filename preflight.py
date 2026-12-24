@@ -7,7 +7,8 @@ picks out NAMES, and sends only those names to Privacy Automated:
     keys        names of keys and settings (OPENAI_API_KEY), never their values
     hosts       web addresses, the host only (api.openai.com), never the path or query
     packages    software packages the change adds (npm `openai`, PyPI `anthropic`)
-    fields      names of new database fields (diagnosis, date_of_birth)
+    fields      names of new database fields (diagnosis, date_of_birth), and since 0.6.0 of fields declared in
+                application code, only where the name points to personal data
     regions     cloud regions a database or file store is set up in (ap-south-1), with the kind of store
 
 With them it sends the repository's name, the change's number, its commit id, and the owners its owners file
@@ -50,8 +51,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 MARK = "<!-- privacy-automated-preflight -->"
+HELD = "This change is held until your privacy lead presses Looked in Privacy Automated. Then run this check again."
 DEFAULT_URL = "https://app.privacyautomated.ai/api/preflight/v1/changes"
 WAIT_AT_MOST = 120  # seconds in all spent waiting when Privacy Automated says "slow down" (a note within 2 minutes)
 LIMIT = 2000  # names of each kind sent at most; past it the request says how many were left out
@@ -156,6 +158,105 @@ SCHEMA_FILE = re.compile(r"(schema[\w.-]*\.json|openapi[\w.-]*\.(ya?ml|json)|swa
 SCHEMA_PROPERTY = re.compile(r"^\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?\s*:\s*(\{|$)")
 SCHEMA_WORDS = {"properties", "type", "items", "required", "components", "schemas", "paths", "definitions",
                 "allOf", "anyOf", "oneOf", "responses", "content", "parameters", "requestBody", "example", "examples"}
+
+# Fields declared in application code (0.6.0): a dataclass, a type, a struct, a form. Code declares far more names than a
+# database does, so only those whose name points to personal data are kept: the words below are the ones Privacy
+# Automated matches a field on (apps/api/src/preflight/hints.py and match.py; a test holds the two equal). Any other
+# name in code stays where it is. One line at a time, as a change shows only the lines it adds.
+PERSONAL_WORDS = frozenset({
+    "diagnosis", "diagnoses", "icd10", "icd 10", "medication", "medications", "prescription", "prescriptions",
+    "allergy", "allergies", "symptom", "symptoms", "medical history", "medical record", "medical condition",
+    "health condition", "blood type", "disability", "disabilities", "pregnancy", "pregnant", "mental health",
+    "lab result", "lab results", "health record", "health data", "genetic", "genotype", "genome", "dna",
+    "biometric", "biometrics", "faceprint", "face embedding", "face template", "face vector", "voiceprint",
+    "iris scan", "iris template", "retina scan", "palm print", "fingerprint template", "race", "ethnicity",
+    "ethnic origin", "ethnic group", "political party", "political affiliation", "political view",
+    "political views", "political opinion", "religion", "religious affiliation", "religious belief", "faith",
+    "trade union", "union member", "union membership", "sexual orientation", "sex life", "sexuality",
+    "criminal record", "criminal history", "conviction", "convictions", "offence", "offense", "arrest record",
+    "citizenship", "immigration status", "visa status", "residency status", "latitude", "longitude", "geolocation",
+    "gps", "geo point", "precise location", "card number", "credit card", "debit card", "cvv", "cvc", "iban",
+    "bank account", "routing number", "sort code", "ssn", "social security number", "national id",
+    "passport number", "passport no", "driver license", "drivers license", "driving licence", "tax id", "nino",
+    "aadhaar", "is minor", "is child", "parental consent", "parent consent", "guardian consent", "guardian email",
+    "coppa",
+})
+BIRTH_WORDS = frozenset({
+    "birthdate", "birthday", "birthdt", "borndate", "bornon", "dateborn", "dateofbirth", "dob",
+})
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_N = r"(?P<n>[A-Za-z_][A-Za-z0-9_]*)"
+# a type as Python writes it, ended by what may follow it, so a sentence in a docstring is not one
+_PY_TYPE = r"[\"']?[A-Za-z_][\w.]*(?:\[[^#]*\])?[\"']?(?:\s*\|\s*[\"']?[A-Za-z_][\w.]*(?:\[[^=#|]*\])?[\"']?)*"
+_PYTHON = (
+    re.compile(rf"(?:^|[(,])\s*{_N}\s*:\s*{_PY_TYPE}\s*(?==|,|\)|#|$)"),
+    re.compile(rf"^\s*self\.{_N}\s*(?::[^=]+)?=(?!=)"),
+    re.compile(rf"^\s*{_N}\s*=\s*(?:\w+\.)*(?:\w*Field|(?<=fields\.)\w+|(?<=forms\.)\w+)\("),
+)
+# TypeScript and JavaScript: a property whose value starts as a type or a schema does (string, Date, {, z.string()),
+# so `latitude: 5` and `dob: user.dob` are not declarations
+_SCRIPT = (
+    re.compile(rf"(?:^|[{{;,(])\s*(?:(?:public|private|protected|readonly|static|declare|override)\s+)*[\"']?{_N}[\"']?"
+               r"\s*[?!]?\s*:\s*(?:string|number|boolean|bigint|any|unknown|null|undefined|object|[A-Z]\w*|\{|\[|"
+               r"(?:z|yup|joi|t|v|s|types|schema)\.\w+)"),
+    re.compile(rf"^\s*(?:(?:public|private|protected|readonly|static)\s+)+#?{_N}\s*[;=]"),
+)
+_TYPE = r"[A-Za-z_][\w.]*(?:<[^;=()]*>)?(?:\[\])?\??"
+_NOT_A_TYPE = r"(?!(?:return|throw|new|package|import|using|else|await|yield|goto|case|delete|in|is|as|typeof)\b)"
+_TYPED = (   # Java, C# and Dart: the type before the name, alone on a line or in a record's or a constructor's list
+    re.compile(rf"^\s*(?:@\w+(?:\([^)]*\))?\s*)*(?:(?:public|private|protected|internal|static|final|readonly|required|"
+               rf"virtual|override|volatile|transient|const|late|init|sealed)\s+)*{_NOT_A_TYPE}{_TYPE}\s+{_N}\s*"
+               r"(?:;|=(?!=)|\{\s*(?:get|$)|$)"),
+    re.compile(rf"[(,]\s*(?:@\w+(?:\([^)]*\))?\s*)*(?:final\s+|required\s+)*{_NOT_A_TYPE}{_TYPE}\s+{_N}\s*(?=[,)])"),
+    re.compile(rf"^\s*(?:final\s+)?{_NOT_A_TYPE}{_TYPE}\s+{_N},\s*$"),
+)
+_BOUND = (re.compile(rf"\b(?:val|var|let)\s+{_N}\s*(?::|=)"),
+          re.compile(rf"(?:^|[(,])\s*{_N}\s*:\s*[A-Z\[]"))       # Kotlin, Swift, Scala
+_GO = (re.compile(rf"^\s+{_NOT_A_TYPE}{_N}\s+(?:\*|\[\])*[A-Za-z_][\w.]*(?:\[[\w.]+\][\w.*]+)?\s*(?:`[^`]*`)?\s*(?://.*)?$"),)
+_RUST = (re.compile(rf"(?:^|[{{(,])\s*(?:pub(?:\([^)]*\))?\s+)?{_N}\s*:\s*&?(?:'\w+\s+)?[A-Za-z][\w:]*(?:<.*>)?\s*(?=,|\}}|\)|$)"),)
+_PHP = (re.compile(rf"\b(?:public|private|protected|var|readonly)\s+(?:(?:static|readonly)\s+)*(?:\??[\w\\|]+\s+)?\${_N}"),)
+_RUBY = (re.compile(rf"^\s*(?:attribute|field|property)\s*\(?\s*:{_N}"),)
+_RUBY_ATTRS = re.compile(r"^\s*attr_(?:accessor|reader|writer)\s+(.*)")
+_GRAPHQL = (re.compile(rf"^\s*{_N}\s*(?:\([^)]*\))?\s*:\s*\[?[A-Z]\w*"),)
+_PROTO = (re.compile(rf"^\s*(?:repeated\s+|optional\s+|required\s+)?[A-Za-z_][\w.]*\s+{_N}\s*=\s*\d+"),)
+CODE_FIELDS = {
+    **dict.fromkeys(("py", "pyi"), _PYTHON),
+    **dict.fromkeys(("ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte"), _SCRIPT),
+    **dict.fromkeys(("java", "cs", "dart"), _TYPED), **dict.fromkeys(("kt", "kts", "swift", "scala"), _BOUND),
+    "go": _GO, "rs": _RUST, "php": _PHP, "rb": _RUBY, **dict.fromkeys(("graphql", "gql"), _GRAPHQL), "proto": _PROTO}
+# a test's made-up person is not a field the product holds
+TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec|specs|fixtures|testdata|__mocks__)/|(^|/)(test_[^/]*|conftest)\.py$|"
+                       r"[._-](test|tests|spec)\.\w+$|(Test|Tests|Spec)\.(java|kt|cs|scala|swift|php)$")
+COMMENT = re.compile(r"^\s*(#(?!\[)|//|/\*|\*|--|<!--)")
+TOO_LONG = 1000   # characters: a longer line is generated, not declared by hand
+
+
+def points_to_personal_data(name: str) -> bool:
+    """Whether a field's name holds one of the words Privacy Automated matches a field on. Read as Privacy Automated
+    reads it: ``diagnosisCode``, ``diagnosis_code`` and ``DiagnosisCode`` are the same words."""
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", _CAMEL.sub(" ", name)) if w]
+    phrases = {" ".join(words[i:j]) for i in range(len(words)) for j in range(i + 1, min(i + 4, len(words)) + 1)}
+    if phrases & PERSONAL_WORDS:
+        return True
+    parts = [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", name)]
+    return any("".join(parts[i:j]) in BIRTH_WORDS for i in range(len(parts)) for j in range(i + 1, len(parts) + 1))
+
+
+def read_code_fields(path: str, lines: list[str], found: Found) -> None:
+    """The fields application code declares, kept only where the name points to personal data."""
+    patterns = CODE_FIELDS.get(path.rsplit(".", 1)[-1].lower() if "." in path else "")
+    if not patterns or TEST_FILE.search(path):
+        return
+    for line in lines:
+        if len(line) > TOO_LONG or COMMENT.match(line):
+            continue
+        names = [m.group("n") for pat in patterns for m in pat.finditer(line)]
+        if patterns is _RUBY and (m := _RUBY_ATTRS.match(line)):
+            names += re.findall(r":([A-Za-z_][A-Za-z0-9_]*)", m.group(1))
+        for name in names:
+            if len(name) <= 200 and points_to_personal_data(name):
+                found.add("fields", name, path)
+
 
 # Regions. AWS is read with the kind of store set up near it; Google Cloud is sent as seen.
 AWS_REGION = re.compile(r"\b((?:us|eu|ap|ca|sa|me|af|il|mx)-(?:north|south|east|west|central|northeast|southeast|northwest|southwest)-\d)\b")
@@ -1075,6 +1176,7 @@ def read_change(diff: str, show_file=lambda rev, path: None, list_dir=None) -> F
         read_keys(path, lines, found)
         read_hosts(path, lines, found)
         read_fields(path, lines, found)
+        read_code_fields(path, lines, found)
         read_regions(path, lines, found)
         if manifest_kind(path):
             read_packages(path, show_file("base", path), show_file("head", path), found)
@@ -1554,6 +1656,7 @@ def first_look(root: str) -> tuple[Found, int, dict[str, int]]:
         read_keys(path, lines, found)
         read_hosts(path, lines, found)
         read_fields(path, lines, found)
+        read_code_fields(path, lines, found)
         read_regions(path, lines, found)
         if manifest_kind(path):
             read_packages(path, None, text, found)
@@ -1858,7 +1961,7 @@ def main_github() -> int:
             summary(f"Privacy Automated answered, but the note could not be written on the change: {e}")
     summary(note or "Privacy Automated Preflight: checked, nothing found.")
     if answer.get("hold"):
-        summary(answer.get("hold_line") or "This change is held until your privacy lead has looked.")
+        summary(answer.get("hold_line") or HELD)
         return 1
     return 0
 
@@ -2164,7 +2267,7 @@ def run_pipeline(p: Pipeline, key: str, url: str) -> int:
         summary(f"Privacy Automated answered, but the note could not be written on the change: {e}")
     summary(note or "Privacy Automated Preflight: checked, nothing found.")
     if answer.get("hold"):
-        summary(answer.get("hold_line") or "This change is held until your privacy lead has looked.")
+        summary(answer.get("hold_line") or HELD)
         return 1
     return 0
 

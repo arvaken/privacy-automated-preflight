@@ -4,7 +4,8 @@
 #   PRIVACY_AUTOMATED_KEY              your Preflight key
 #   PRIVACY_AUTOMATED_BITBUCKET_TOKEN  a repository access token with the scope "Pull requests: Write", to write one
 #                                      comment on the pull request. Without it the note is in the job log only.
-# First look: Pipelines > Run pipeline > custom: privacy-automated-first-look.
+# First look: on its own, the day this file reaches main or master. Or by hand: Pipelines > Run pipeline > custom:
+# privacy-automated-first-look.
 definitions:
   steps:
     - step: &preflight
@@ -12,13 +13,23 @@ definitions:
         image: python:3.12
         max-time: 15
         script:
-          - curl -fsSL -o /tmp/preflight.py https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.3.2/preflight.py
-          - echo "a0177c88019d59f46eee678988284d8afb553aea2d29604873bef8876e583ee3  /tmp/preflight.py" | sha256sum -c -
+          # "true" skips the first look this step takes on its own the day the file reaches main
+          # or master. Off by default.
+          - export PRIVACY_AUTOMATED_SKIP_FIRST_LOOK=false
+          - curl -fsSL -o /tmp/preflight.py https://raw.githubusercontent.com/arvaken/privacy-automated-preflight/v0.6.0/preflight.py
+          - echo "6c281493922ec8ac4f27ff41228901c6a29d61a7101c0b8b7c38024422cfa8c8  /tmp/preflight.py" | sha256sum -c -
           - python3 /tmp/preflight.py
 pipelines:
   pull-requests:
     '**':
       - step: *preflight
+  branches:
+    '{main,master}':
+      - step:
+          <<: *preflight
+          condition:
+            changesets:
+              includePaths: [bitbucket-pipelines.yml]
   custom:
     privacy-automated-first-look:
       - variables:

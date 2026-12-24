@@ -6,9 +6,14 @@ Preflight runs inside your own GitHub each time someone proposes a change. It re
 picks out names, and sends those names to Privacy Automated. Your code never leaves GitHub.
 
 **What leaves GitHub:** the repository's name, the change's number, its commit id, the owners named in your owners
-file, and the names it found: names of keys and settings, web addresses (the host only), software packages, database
-field names and cloud regions. Never a value, a secret, a file or a line of code. Every run prints the whole request
+file, and the names it found: names of keys and settings, web addresses (the host only), software packages, field names
+(see below) and cloud regions. Never a value, a secret, a file or a line of code. Every run prints the whole request
 in its job log.
+
+**Which fields it reads:** every new column it recognizes in a database file, migration or model. Since version 0.6.0
+also fields declared in application code (Python, JavaScript, TypeScript, Java, Kotlin, C#, Go, Ruby, PHP, Swift, Rust,
+Scala, Dart, GraphQL and Protocol Buffers), but only those whose name points to personal data, such as `date_of_birth`
+or `diagnosis`. Any other name in your code stays in GitHub. It skips test files there.
 
 **What it needs:** permission to read the proposed change and to write one note on it. Nothing else.
 
